@@ -1,0 +1,4 @@
+#!/bin/bash
+# fang-gaming-session — FangOS Gaming Mode: fullscreen Steam via Gamescope.
+# Launched from the login screen's session picker.
+exec /usr/bin/gamescope -f -W 1920 -H 1080 --adaptive-sync -- /usr/bin/steam -steamos -fulldesktop

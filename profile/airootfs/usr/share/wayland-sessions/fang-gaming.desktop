@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=FangOS Gaming Mode
+Comment=Boot straight into Steam fullscreen via Gamescope
+Exec=/usr/bin/fang-gaming-session
+Type=Application
+DesktopNames=gamescope
