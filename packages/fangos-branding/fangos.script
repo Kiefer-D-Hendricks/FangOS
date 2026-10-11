@@ -1,6 +1,145 @@
-image = Image("background.png");
-sprite = Sprite(image);
+# FangOS animated boot splash
+# Dark green gradient + pulsing glow + drifting embers + progress bar.
+# Distinct from the static syslinux splash: wordmark composition, animated.
 
-sprite.SetX((Window.GetWidth() - image.GetWidth()) / 2);
-sprite.SetY((Window.GetHeight() - image.GetHeight()) / 2);
-sprite.SetZ(100);
+#---------------------------------- Background ---------------------------------
+# Near-black green-tinted gradient (#0A0D0B -> #0E2018)
+Window.SetBackgroundTopColor(0.039, 0.051, 0.043);
+Window.SetBackgroundBottomColor(0.055, 0.125, 0.094);
+
+cx = 0 + Window.GetWidth() / 2;
+cy = 0 + Window.GetHeight() / 2;
+
+#------------------------------------ Glow -------------------------------------
+# Soft radial glow behind the wordmark, gently pulsing (slow cosine, no strobe)
+glow.image = Image("glow.png");
+glow.sprite = Sprite(glow.image);
+glow.x = cx - glow.image.GetWidth() / 2;
+glow.y = (cy - 70) - glow.image.GetHeight() / 2;
+glow.sprite.SetPosition(glow.x, glow.y, 50);
+glow.sprite.SetOpacity(0.4);
+glow.angle = 0;
+
+#------------------------------------ Logo -------------------------------------
+logo.image = Image("logo.png");
+logo.sprite = Sprite(logo.image);
+logo.sprite.SetPosition(cx - logo.image.GetWidth() / 2,
+                         cy - logo.image.GetHeight() / 2 - 70,
+                         100);
+logo.sprite.SetOpacity(1);
+
+#----------------------------------- Embers ------------------------------------
+# Small green embers drifting upward with a soft sine wobble, fading at edges
+NUM_EMBERS = 14;
+ember_base = Image("ember.png");
+for (i = 0; i < NUM_EMBERS; i++)
+  {
+    s = 0.5 + (i % 4) * 0.25;
+    ember[i].image = ember_base.Scale(ember_base.GetWidth() * s,
+                                      ember_base.GetHeight() * s);
+    ember[i].sprite = Sprite(ember[i].image);
+    ember[i].base_x = 0 + Math.Int((i * 911 + 173) % Window.GetWidth());
+    ember[i].y = 0 + Math.Int((i * 1573 + 421) % Window.GetHeight());
+    ember[i].speed = 0.8 + (i % 5) * 0.35;
+    ember[i].phase = (i * 2.13) % (2 * Math.Pi);
+    ember[i].wobble_speed = 0.015 + (i % 3) * 0.008;
+    ember[i].sprite.SetPosition(ember[i].base_x, ember[i].y, 60);
+    ember[i].sprite.SetOpacity(0);
+  }
+
+#-------------------------------- Progress bar ---------------------------------
+bar_track.image = Image("bar_track.png");
+bar_track.sprite = Sprite(bar_track.image);
+bar_track.x = cx - bar_track.image.GetWidth() / 2;
+bar_track.y = cy + 150;
+bar_track.sprite.SetPosition(bar_track.x, bar_track.y, 100);
+
+bar_fill.orig = Image("bar_fill.png");
+bar_fill.w = bar_fill.orig.GetWidth();
+bar_fill.h = bar_fill.orig.GetHeight();
+bar_fill.image = bar_fill.orig;
+bar_fill.sprite = Sprite(bar_fill.image);
+bar_fill.x = bar_track.x + (bar_track.image.GetWidth() - bar_fill.w) / 2;
+bar_fill.y = bar_track.y + (bar_track.image.GetHeight() - bar_fill.h) / 2;
+bar_fill.sprite.SetPosition(bar_fill.x, bar_fill.y, 101);
+bar_fill.last_w = bar_fill.w;
+
+fun progress_callback (duration, progress)
+  {
+    w = Math.Int(global.bar_fill.w * progress);
+    if (w < 2)
+      w = 2;
+    if (w > global.bar_fill.w)
+      w = global.bar_fill.w;
+    if (w != global.bar_fill.last_w)
+      {
+        global.bar_fill.last_w = w;
+        global.bar_fill.image = global.bar_fill.orig.Scale(w, global.bar_fill.h);
+        global.bar_fill.sprite.SetImage(global.bar_fill.image);
+      }
+  }
+
+Plymouth.SetBootProgressFunction(progress_callback);
+
+#------------------------------ Animation loop ---------------------------------
+fun refresh_callback ()
+  {
+    # gentle glow pulse, ~0.35 Hz
+    global.glow.angle += 0.037;
+    if (global.glow.angle > 2 * Math.Pi)
+      global.glow.angle -= 2 * Math.Pi;
+    glow_op = 0.30 + 0.25 * (Math.Cos(global.glow.angle) + 1) / 2;
+    global.glow.sprite.SetOpacity(glow_op);
+
+    # embers rise, wobble, fade at screen edges
+    for (i = 0; i < global.NUM_EMBERS; i++)
+      {
+        global.ember[i].y -= global.ember[i].speed;
+        if (global.ember[i].y < 0 - 30)
+          {
+            global.ember[i].y = 0 + Window.GetHeight() + 30;
+            global.ember[i].base_x = 0 +
+              Math.Int((global.ember[i].base_x + 389) % Window.GetWidth());
+          }
+        global.ember[i].phase += global.ember[i].wobble_speed;
+        ex = global.ember[i].base_x + Math.Sin(global.ember[i].phase) * 36;
+        global.ember[i].sprite.SetX(ex);
+        global.ember[i].sprite.SetY(global.ember[i].y);
+        op = 0.6 * Math.Sin(Math.Pi *
+              (global.ember[i].y - 0) / Window.GetHeight());
+        if (op < 0)
+          op = 0;
+        if (op > 0.6)
+          op = 0.6;
+        global.ember[i].sprite.SetOpacity(op);
+      }
+  }
+
+Plymouth.SetRefreshFunction(refresh_callback);
+
+#------------------------------------ Quit -------------------------------------
+fun quit_callback ()
+  {
+    logo.sprite.SetOpacity(1);
+  }
+
+Plymouth.SetQuitFunction(quit_callback);
+
+#---------------------------------- Message ------------------------------------
+message_sprite = Sprite();
+message_sprite.SetPosition(10, 10, 10000);
+
+fun display_message_callback (text)
+  {
+    my_image = Image.Text(text, 1, 1, 1);
+    message_sprite.SetImage(my_image);
+  }
+
+fun hide_message_callback (text)
+  {
+    message_sprite = Sprite();
+    message_sprite.SetPosition(10, 10, 10000);
+  }
+
+Plymouth.SetDisplayMessageFunction(display_message_callback);
+Plymouth.SetHideMessageFunction(hide_message_callback);

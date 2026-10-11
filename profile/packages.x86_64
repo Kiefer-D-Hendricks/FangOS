@@ -117,6 +117,15 @@ ttf-jetbrains-mono
 usb_modeswitch
 usbmuxd
 usbutils
+# Gaming
+gamemode
+gamescope
+lib32-mesa
+lib32-vulkan-intel
+lib32-vulkan-radeon
+mangohud
+proton-ge-custom-bin
+steam
 # Useful Desktop Integration
 vim
 vulkan-intel

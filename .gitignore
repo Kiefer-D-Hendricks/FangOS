@@ -30,3 +30,4 @@ packages/*/*.pkg.tar.zst
 packages/calamares/*.tar.gz
 build-*.log
 work-fang*/
+work-*/

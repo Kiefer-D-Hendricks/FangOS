@@ -1,0 +1,15 @@
+#!/bin/bash
+
+build() {
+    # Drop the NVIDIA GSP firmware blobs (used by nouveau on Turing and
+    # newer GPUs, ~107MB). They only affect the early-boot Plymouth splash
+    # on NVIDIA hardware, which falls back to simpledrm. The live desktop
+    # still loads full nouveau firmware from the squashfs.
+    rm -rf "$BUILDROOT/usr/lib/firmware/nvidia"
+}
+
+help() {
+    cat <<HELPEOF
+Drops NVIDIA GSP firmware from the initramfs to slim it down.
+HELPEOF
+}

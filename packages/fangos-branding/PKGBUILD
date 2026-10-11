@@ -1,6 +1,6 @@
 pkgname=fangos-branding
 pkgver=1.0
-pkgrel=2
+pkgrel=6
 pkgdesc="FangOS desktop branding"
 arch=('any')
 license=('custom')
@@ -13,14 +13,24 @@ source=(
     '99-fangos-wallpaper.hook'
     'fangos.plymouth'
     'fangos.script'
-    'fangos-splash.png'
+    'logo.png'
+    'glow.png'
+    'ember.png'
+    'bar_track.png'
+    'bar_fill.png'
 )
 
-sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
 
 package() {
     install -Dm644 "$srcdir/fangos-default.png" \
         "$pkgdir/usr/share/fangos/fangos-default.png"
+
+    # The live session reads the wallpaper from the FangOS Plasma theme path
+    # (see profile's plasma-org.kde.plasma.desktop-appletsrc) — install it
+    # there directly so it can never go stale in the profile again.
+    install -Dm644 "$srcdir/fangos-default.png" \
+        "$pkgdir/usr/share/wallpapers/FangOS/contents/images/fangos-default.png"
 
     install -Dm755 "$srcdir/fangos-apply-wallpaper" \
         "$pkgdir/usr/bin/fangos-apply-wallpaper"
@@ -34,7 +44,9 @@ package() {
     install -Dm644 "$srcdir/fangos.script" \
         "$pkgdir/usr/share/plymouth/themes/fangos/fangos.script"
 
-    install -Dm644 "$srcdir/fangos-splash.png" \
-      "$pkgdir/usr/share/plymouth/themes/fangos/background.png"
+    for a in logo.png glow.png ember.png bar_track.png bar_fill.png; do
+        install -Dm644 "$srcdir/$a" \
+            "$pkgdir/usr/share/plymouth/themes/fangos/$a"
+    done
 
 }
