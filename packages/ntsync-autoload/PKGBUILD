@@ -1,0 +1,15 @@
+pkgname=ntsync-autoload
+pkgver=1.0
+pkgrel=2
+pkgdesc="Autoload the in-tree ntsync kernel module at boot (for Proton/Wine NT sync primitives)"
+arch=('any')
+license=('GPL')
+source=('ntsync.conf' '99-ntsync.rules')
+sha256sums=('87658769216bbf702c94f1b191f19350b2de327508479fabcf3c3c59bab03b7f' '0d01cb165c1c7ec47244effb2cda725e6c5784d93f824d01703d8d6ac4828f86')
+
+package() {
+    install -Dm644 "$srcdir/ntsync.conf" \
+        "$pkgdir/usr/lib/modules-load.d/ntsync.conf"
+    install -Dm644 "$srcdir/99-ntsync.rules" \
+        "$pkgdir/usr/lib/udev/rules.d/99-ntsync.rules"
+}

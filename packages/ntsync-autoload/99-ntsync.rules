@@ -1,0 +1,4 @@
+# Give the ntsync character device usable permissions so unprivileged
+# Wine/Proton processes can open /dev/ntsync (the kernel creates it
+# root-only by default, which silently disables NT sync primitives).
+KERNEL=="ntsync", MODE="0666"

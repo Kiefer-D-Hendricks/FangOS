@@ -28,6 +28,7 @@ f2fs-tools
 fangos-branding
 fang
 fangos-welcome
+ntsync-autoload
 # FangOS desktop
 fatresize
 firefox
