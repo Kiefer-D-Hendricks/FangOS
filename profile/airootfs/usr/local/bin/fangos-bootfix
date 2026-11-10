@@ -1,0 +1,28 @@
+#!/bin/sh
+# FangOS boot safety fix (runs in the target chroot near the end of install).
+#
+# FangOS installs btrfs with compress=zstd:1 and /boot lives inside the
+# root subvolume, so kernel and initramfs files are written under btrfs
+# compression. Whether a given file actually gets compressed extents is
+# a per-extent heuristic coin flip. GRUB's btrfs reader cannot be trusted
+# with compressed boot files -- the failure is GRUB's "premature end of
+# file" while loading vmlinuz, and BOTH menu entries die because both
+# load the same kernel (seen on a VMware install, Nov 2026, while bare
+# metal installs of the same ISO booted fine).
+#
+# Fix, permanently, for this install:
+#   1. Set /boot's btrfs compression property to "none". The property is
+#      inherited by every file created in /boot from now on -- future
+#      kernel updates and grub.cfg rewrites land uncompressed forever.
+#   2. Rewrite the boot files that already exist so the ones written
+#      during this install are re-stored uncompressed as well.
+# Non-btrfs layouts (ext4 root, separate /boot) skip cleanly.
+[ "$(stat -f -c %T /boot 2>/dev/null)" = "btrfs" ] || exit 0
+command -v btrfs >/dev/null 2>&1 || exit 0
+btrfs property set /boot compression none 2>/dev/null || exit 0
+for f in /boot/vmlinuz-* /boot/initramfs-*.img /boot/*-ucode.img; do
+    [ -f "$f" ] || continue
+    cp -a "$f" "$f.fangos-nocompress" && mv -f "$f.fangos-nocompress" "$f"
+done
+sync
+exit 0
