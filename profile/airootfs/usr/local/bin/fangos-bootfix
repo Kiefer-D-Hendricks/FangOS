@@ -16,13 +16,20 @@
 #      kernel updates and grub.cfg rewrites land uncompressed forever.
 #   2. Rewrite the boot files that already exist so the ones written
 #      during this install are re-stored uncompressed as well.
+#      The copy must be a REAL copy: plain cp reflinks extents by default
+#      (cloned extents keep their compression), and cp -a preserves the
+#      btrfs.compression xattr, re-marking fresh copies zstd. Either one
+#      silently leaves the kernel encoded and GRUB still fails -- that is
+#      exactly what the first version of this fix did (verified with
+#      filefrag on 2026-11-11: shared extents + carried xattr). Hence
+#      --reflink=never --no-preserve=xattr,context below.
 # Non-btrfs layouts (ext4 root, separate /boot) skip cleanly.
 [ "$(stat -f -c %T /boot 2>/dev/null)" = "btrfs" ] || exit 0
 command -v btrfs >/dev/null 2>&1 || exit 0
 btrfs property set /boot compression none 2>/dev/null || exit 0
 for f in /boot/vmlinuz-* /boot/initramfs-*.img /boot/*-ucode.img; do
     [ -f "$f" ] || continue
-    cp -a "$f" "$f.fangos-nocompress" && mv -f "$f.fangos-nocompress" "$f"
+    cp --reflink=never --no-preserve=xattr,context "$f" "$f.fangos-nocompress" && mv -f "$f.fangos-nocompress" "$f"
 done
 sync
 exit 0
