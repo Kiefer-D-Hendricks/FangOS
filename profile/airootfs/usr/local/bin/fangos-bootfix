@@ -2,13 +2,27 @@
 # FangOS boot safety fix (runs in the target chroot near the end of install).
 #
 # FangOS installs btrfs with compress=zstd:1 and /boot lives inside the
-# root subvolume, so kernel and initramfs files are written under btrfs
-# compression. Whether a given file actually gets compressed extents is
-# a per-extent heuristic coin flip. GRUB's btrfs reader cannot be trusted
-# with compressed boot files -- the failure is GRUB's "premature end of
-# file" while loading vmlinuz, and BOTH menu entries die because both
-# load the same kernel (seen on a VMware install, Nov 2026, while bare
-# metal installs of the same ISO booted fine).
+# root subvolume. Two distinct btrfs storage quirks make GRUB fail to
+# load the kernel with "premature end of file" (loader/*/linux.c) while
+# Linux itself reads the same file perfectly:
+#
+#   1. COMPRESSION. Boot files written during install may get zstd
+#      compressed extents (a per-extent heuristic coin flip), and GRUB's
+#      btrfs reader cannot be trusted with them. Seen on a VMware
+#      install, Nov 2026, while bare-metal installs of the same ISO
+#      booted fine.
+#
+#   2. TRAILING HOLE. The kernel image ends in zero padding. That tail
+#      travels through the squashfs as sparse data, and btrfs stores
+#      all-zero writeback as a hole even on an honest copy -- so the
+#      installed vmlinuz can end up with an inode size that runs past
+#      its last extent (17,248,768-byte file, 17,248,256 bytes of
+#      extent: a 512-byte hole). Linux synthesizes the zeros on read
+#      (the file hashes perfectly), but GRUB's btrfs reader stops at
+#      the end of the last extent and reports premature EOF. Proven in
+#      QEMU on 2026-11-16 against the 2026.11.11 ISO: byte-identical
+#      kernel, GRUB loads it once the tail sits in a real extent, and
+#      the installed system boots to the login screen.
 #
 # Fix, permanently, for this install:
 #   1. Set /boot's btrfs compression property to "none". The property is
@@ -23,13 +37,24 @@
 #      exactly what the first version of this fix did (verified with
 #      filefrag on 2026-11-11: shared extents + carried xattr). Hence
 #      --reflink=never --no-preserve=xattr,context below.
+#   3. Read each rewritten file's final partial block and write those
+#      same bytes back in place. Writing the tail forces btrfs to
+#      allocate a real extent for it, closing any trailing hole without
+#      changing a single byte of content.
 # Non-btrfs layouts (ext4 root, separate /boot) skip cleanly.
 [ "$(stat -f -c %T /boot 2>/dev/null)" = "btrfs" ] || exit 0
 command -v btrfs >/dev/null 2>&1 || exit 0
 btrfs property set /boot compression none 2>/dev/null || exit 0
+bsize=$(stat -f -c %s /boot 2>/dev/null)
+case "$bsize" in ''|*[!0-9]*) bsize=4096 ;; esac
 for f in /boot/vmlinuz-* /boot/initramfs-*.img /boot/*-ucode.img; do
     [ -f "$f" ] || continue
     cp --reflink=never --no-preserve=xattr,context "$f" "$f.fangos-nocompress" && mv -f "$f.fangos-nocompress" "$f"
+    size=$(stat -c %s "$f" 2>/dev/null) || continue
+    rem=$((size % bsize))
+    if [ "$rem" -gt 0 ]; then
+        dd if="$f" of="$f" bs=1 skip=$((size - rem)) seek=$((size - rem)) count="$rem" conv=notrunc status=none 2>/dev/null
+    fi
 done
 sync
 exit 0
