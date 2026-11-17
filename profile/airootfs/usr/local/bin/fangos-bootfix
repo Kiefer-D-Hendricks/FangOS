@@ -42,6 +42,12 @@
 #      allocate a real extent for it, closing any trailing hole without
 #      changing a single byte of content.
 # Non-btrfs layouts (ext4 root, separate /boot) skip cleanly.
+# The Gaming Mode session script must be executable, or the login
+# screen loops forever: SDDM gets Permission denied and falls back
+# to the greeter. Its mode is pinned in profiledef.sh; repair it
+# here too, before the btrfs-only section below, so no install can
+# ship a dead default session on any filesystem.
+[ -f /usr/bin/fang-gaming-session ] && chmod 755 /usr/bin/fang-gaming-session 2>/dev/null
 [ "$(stat -f -c %T /boot 2>/dev/null)" = "btrfs" ] || exit 0
 command -v btrfs >/dev/null 2>&1 || exit 0
 btrfs property set /boot compression none 2>/dev/null || exit 0

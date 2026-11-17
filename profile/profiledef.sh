@@ -23,6 +23,7 @@ file_permissions=(
   ["/usr/local/bin/Installation_guide"]="0:0:755"
   ["/usr/local/bin/livecd-sound"]="0:0:755"
   ["/usr/local/bin/fangos-bootfix"]="0:0:755"
+  ["/usr/bin/fang-gaming-session"]="0:0:755"
   ["/usr/local/bin/calamares-fix-bootmnt"]="0:0:755"
   ["/home/fang"]="1000:1000:0755"
   ["/home/fang/.config"]="1000:1000:0755"
