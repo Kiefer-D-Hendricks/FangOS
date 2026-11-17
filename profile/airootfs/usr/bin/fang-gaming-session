@@ -1,4 +1,9 @@
 #!/bin/bash
 # fang-gaming-session — FangOS Gaming Mode: fullscreen Steam via Gamescope.
 # Launched from the login screen's session picker.
-exec /usr/bin/gamescope -f -W 1920 -H 1080 --adaptive-sync -- /usr/bin/steam -steamos -fulldesktop
+if ! /usr/bin/gamescope -f -W 1920 -H 1080 --adaptive-sync -- /usr/bin/steam -steamos -fulldesktop; then
+    # Gamescope could not start (most often: no Vulkan-capable GPU, e.g.
+    # a VM without 3D acceleration). Never leave the user at a dead
+    # screen or a login loop -- land them on the Plasma desktop.
+    exec /usr/bin/startplasma-wayland
+fi
