@@ -13,6 +13,7 @@ complete -c fang -f -n '__fish_use_subcommand' -a list -d 'List installed packag
 complete -c fang -f -n '__fish_use_subcommand' -a clean -d 'Clear the pacman package cache'
 complete -c fang -f -n '__fish_use_subcommand' -a orphans -d 'List orphaned packages'
 complete -c fang -f -n '__fish_use_subcommand' -a why -d 'Show why a package is installed'
+complete -c fang -f -n '__fish_use_subcommand' -a doctor -d 'Check your system for common problems'
 
 # Top-level flags.
 complete -c fang -f -n '__fish_use_subcommand' -s h -l help -d 'Show help and exit'

@@ -21,7 +21,7 @@ _fang_complete() {
 
     # First word: the subcommand itself.
     if [[ $COMP_CWORD -eq 1 ]]; then
-        COMPREPLY=( $(compgen -W "install remove update search info list clean orphans why" -- "$cur") )
+        COMPREPLY=( $(compgen -W "install remove update search info list clean orphans why doctor" -- "$cur") )
         return 0
     fi
 

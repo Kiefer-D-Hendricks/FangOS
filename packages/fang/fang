@@ -9,6 +9,8 @@ handle the Arch User Repository the same friendly way.
 
 import argparse
 import fcntl
+import glob
+import pwd
 import os
 import pty
 import re
@@ -19,10 +21,12 @@ import subprocess
 import sys
 import termios
 
-VERSION = "0.4.1"
+VERSION = "0.5.0"
 
 # Terminal accents (Kiefer Green-ish)
 GREEN = "\033[32m"
+RED = "\033[31m"
+YELLOW = "\033[33m"
 BOLD = "\033[1m"
 RESET = "\033[0m"
 
@@ -340,6 +344,306 @@ def _cmd_orphans(raw_argv, extra, confirmed):
     return 0  # unreachable: run_pacman exits
 
 
+
+# ---------------------------------------------------------------- doctor
+
+def _doctor_run(argv, timeout=15):
+    """Run a command quietly for a doctor check.
+
+    Returns (returncode, stdout); (None, "") when the command can't run.
+    """
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True,
+                           timeout=timeout)
+        return p.returncode, p.stdout
+    except Exception:
+        return None, ""
+
+
+def _multilib_enabled(conf_text):
+    """True when pacman.conf text has an active [multilib] section.
+
+    Active means the section header is uncommented and it carries an
+    uncommented Include line - the stock Arch config has both commented.
+    """
+    in_multi = False
+    for raw in conf_text.splitlines():
+        line = raw.strip()
+        if line.startswith("["):
+            in_multi = line.lower() == "[multilib]"
+            continue
+        if in_multi and line.lower().startswith("include"):
+            return True
+    return False
+
+
+def _check_release():
+    try:
+        with open("/etc/fangos-release") as f:
+            lines = [ln.strip() for ln in f if ln.strip()]
+        if lines:
+            return ("info", "System", " - ".join(lines))
+    except OSError:
+        pass
+    return ("info", "System", "no /etc/fangos-release found "
+            "(doctor still works - it checks any Arch-based system)")
+
+
+def _check_multilib(pacman):
+    rc, out = _doctor_run([pacman, "-Qq"])
+    lib32 = [p for p in out.splitlines() if p.startswith("lib32-")] \
+        if rc == 0 else []
+    try:
+        with open("/etc/pacman.conf") as f:
+            conf = f.read()
+    except OSError:
+        return ("warn", "Multilib", "couldn't read /etc/pacman.conf")
+    if lib32 and not _multilib_enabled(conf):
+        return ("fail", "Multilib",
+                f"{len(lib32)} lib32 packages are installed but [multilib] "
+                "is commented out in /etc/pacman.conf - the next update "
+                "will fail on library versions. Uncomment [multilib] and "
+                "its Include line, then run: fang update")
+    if _multilib_enabled(conf):
+        extra = f" ({len(lib32)} lib32 packages installed)" if lib32 else ""
+        return ("ok", "Multilib", "enabled" + extra)
+    return ("ok", "Multilib", "not enabled, and no lib32 packages need it")
+
+
+def _check_partial_upgrade(pacman):
+    def ver(pkg):
+        rc, out = _doctor_run([pacman, "-Q", pkg])
+        if rc != 0:
+            return None
+        parts = out.split()
+        return parts[1] if len(parts) > 1 else None
+
+    a, b = ver("libffi"), ver("lib32-libffi")
+    if a and b and a != b:
+        return ("fail", "Partial upgrade",
+                f"libffi is {a} but lib32-libffi is {b} - mismatched "
+                "library versions mean a half-finished update. Fix with "
+                "a full update: fang update")
+    if a and b:
+        return ("ok", "Library versions",
+                f"libffi and lib32-libffi match ({a})")
+    return None
+
+
+def _check_pacman_db():
+    issues = []
+    if os.path.exists("/var/lib/pacman/db.lck"):
+        issues.append("a leftover lock file (/var/lib/pacman/db.lck) - "
+                      "if no package tool is running, remove it: "
+                      "sudo rm /var/lib/pacman/db.lck")
+    pacnew = glob.glob("/etc/*.pacnew") + glob.glob("/etc/*/*.pacnew")
+    if pacnew:
+        issues.append(f"{len(pacnew)} .pacnew file(s) waiting in /etc - "
+                      "merge them with pacdiff when you get a chance")
+    if issues:
+        return ("warn", "Package database", " ".join(issues))
+    return ("ok", "Package database", "no stale locks, no waiting .pacnew files")
+
+
+def _check_sync_age():
+    dbs = glob.glob("/var/lib/pacman/sync/*.db")
+    if not dbs:
+        return ("warn", "Package databases",
+                "never synced - run: fang update")
+    import time
+    newest = max(os.path.getmtime(f) for f in dbs)
+    days = (time.time() - newest) / 86400
+    if days > 7:
+        return ("warn", "Package databases",
+                f"last synced {int(days)} days ago - run: fang update")
+    if days >= 1:
+        return ("ok", "Package databases", "synced within the last week")
+    return ("ok", "Package databases", "synced today")
+
+
+def _sudoers_text():
+    texts = []
+    for path in ["/etc/sudoers"] + sorted(glob.glob("/etc/sudoers.d/*")):
+        try:
+            with open(path, errors="replace") as f:
+                texts.append(f.read())
+        except OSError:
+            pass
+    return "\n".join(texts)
+
+
+def _check_sudo():
+    if os.geteuid() == 0:
+        return ("info", "sudo", "running as root, so no sudo check needed")
+    if shutil.which("sudo") is None:
+        return ("fail", "sudo", "sudo isn't installed - you can't "
+                "administer this system without it")
+    rc, _ = _doctor_run(["sudo", "-n", "true"], timeout=5)
+    if rc == 0:
+        return ("ok", "sudo", "works for your user")
+    rc, out = _doctor_run(["sudo", "-n", "-l"], timeout=5)
+    if rc == 0 and ("(ALL" in out or "may run" in out):
+        return ("ok", "sudo", "works for your user "
+                "(it will ask for your password - that's normal)")
+    text = _sudoers_text()
+    if text:
+        wheel_rule = any(ln.strip().startswith("%wheel")
+                         for ln in text.splitlines())
+        rc, groups = _doctor_run(["id", "-nG"])
+        in_wheel = rc == 0 and "wheel" in groups.split()
+        if in_wheel and wheel_rule:
+            return ("ok", "sudo", "you're in wheel and wheel has a sudo "
+                    "rule (it will ask for your password - that's normal)")
+        if in_wheel:
+            return ("fail", "sudo",
+                    "you're in the wheel group but no sudoers rule grants "
+                    "wheel access, so you can't administer this system. "
+                    "Fix as root: create /etc/sudoers.d/10-wheel "
+                    "containing the line: %wheel ALL=(ALL:ALL) ALL")
+        return ("warn", "sudo", "your user isn't in the wheel group, "
+                "so sudo probably won't work for you")
+    return ("warn", "sudo", "couldn't confirm sudo access without a "
+            "password prompt - if sudo fails for you, check that you're "
+            "in the wheel group and /etc/sudoers.d/10-wheel exists")
+
+
+def _check_live_grant():
+    try:
+        user = pwd.getpwuid(os.getuid()).pw_name
+    except Exception:
+        user = ""
+    if user != "fang" and os.path.exists("/etc/sudoers.d/00-fang"):
+        return ("warn", "Install cleanup",
+                "the live session's passwordless sudo file "
+                "(/etc/sudoers.d/00-fang) is still on this installed "
+                "system - remove it: sudo rm /etc/sudoers.d/00-fang")
+    return None
+
+
+def _check_exec_bits():
+    bad = []
+    for path in ("/usr/bin/fang", "/usr/bin/fang-gaming-session"):
+        if os.path.exists(path) and not os.access(path, os.X_OK):
+            bad.append(path)
+    desks = glob.glob("/usr/share/wayland-sessions/*.desktop") + \
+        glob.glob("/usr/share/xsessions/*.desktop")
+    for desk in desks:
+        try:
+            with open(desk, errors="replace") as f:
+                for ln in f:
+                    if ln.startswith("Exec="):
+                        target = ln[5:].strip().split()[0]
+                        if os.path.exists(target) and \
+                                not os.access(target, os.X_OK):
+                            bad.append(target)
+                        break
+        except OSError:
+            continue
+    if bad:
+        return ("fail", "Session programs",
+                "not executable: " + ", ".join(sorted(set(bad))) +
+                " - the login screen will loop instead of signing you "
+                "in. Fix: sudo chmod +x " + " ".join(sorted(set(bad))))
+    return ("ok", "Session programs", "login session programs are executable")
+
+
+def _check_failed_units():
+    rc, out = _doctor_run(["systemctl", "--failed", "--no-legend",
+                           "--no-pager", "--plain"], timeout=10)
+    if rc is None or rc != 0:
+        return None
+    units = []
+    for ln in out.splitlines():
+        toks = [t for t in ln.split() if t != "●"]
+        if toks:
+            units.append(toks[0])
+    if units:
+        return ("warn", "System services",
+                f"{len(units)} failed unit(s): {', '.join(units[:5])} - "
+                "look with: systemctl status <unit>")
+    return ("ok", "System services", "no failed units")
+
+
+def _check_disk():
+    try:
+        u = shutil.disk_usage("/")
+    except OSError:
+        return None
+    pct = u.used * 100 // max(u.total, 1)
+    free = _human_size(u.free)
+    if pct >= 97:
+        return ("fail", "Disk space",
+                f"root filesystem is {pct}% full ({free} free) - clear "
+                "space soon; fang clean is a start")
+    if pct >= 90:
+        return ("warn", "Disk space",
+                f"root filesystem is {pct}% full ({free} free)")
+    return ("ok", "Disk space", f"{pct}% used, {free} free")
+
+
+def _check_boot():
+    kernels = glob.glob("/boot/vmlinuz-*")
+    if not kernels:
+        return None
+    small = [k for k in kernels if os.path.getsize(k) < 1_000_000]
+    small += [i for i in glob.glob("/boot/initramfs-*.img")
+              if os.path.getsize(i) < 1_000_000]
+    if small:
+        return ("warn", "Boot files",
+                "suspiciously small: " + ", ".join(small) +
+                " - a truncated kernel or initramfs won't boot")
+    return ("ok", "Boot files",
+            f"{len(kernels)} kernel image(s), all sized normally")
+
+
+def _cmd_doctor():
+    """Check the system for the problems FangOS machines actually hit."""
+    print(f"{BOLD}FangOS Doctor{RESET} - fang {VERSION}")
+    print("Checking your system...")
+    print()
+    pacman = shutil.which("pacman")
+    checks = [_check_release()]
+    if pacman:
+        checks += [_check_multilib(pacman), _check_partial_upgrade(pacman),
+                   _check_pacman_db(), _check_sync_age()]
+    else:
+        checks.append(("fail", "pacman",
+                       "pacman not found - fang doctor expects an "
+                       "Arch-based system"))
+    checks += [_check_sudo(), _check_live_grant(), _check_exec_bits(),
+               _check_failed_units(), _check_disk(), _check_boot()]
+    counts = {"ok": 0, "warn": 0, "fail": 0}
+    marks = {"ok": GREEN + "✓" + RESET,
+             "warn": YELLOW + "!" + RESET,
+             "fail": RED + "✗" + RESET}
+    for check in checks:
+        if check is None:
+            continue
+        status, title, detail = check
+        if status == "info":
+            print(f"  • {title}: {detail}")
+            continue
+        counts[status] += 1
+        line = f"  {marks[status]} {BOLD}{title}{RESET}"
+        if detail:
+            line += f" - {detail}"
+        print(line)
+    print()
+    total = counts["ok"] + counts["warn"] + counts["fail"]
+    print(f"{counts['ok']} passed, {counts['warn']} warning(s), "
+          f"{counts['fail']} problem(s), out of {total} checks.")
+    if counts["fail"]:
+        print(RED + "Some problems need fixing - each one above "
+              "says how." + RESET)
+        return 1
+    if counts["warn"]:
+        print(YELLOW + "No deal-breakers, but a few things above are "
+              "worth a look." + RESET)
+        return 0
+    print(GREEN + BOLD + "Your system is ready to fang." + RESET)
+    return 0
+
+
 def _cmd_clean():
     """Clear the pacman package cache and report the freed space."""
     cache_dir = "/var/cache/pacman/pkg"
@@ -405,6 +709,8 @@ def build_parser():
     sp = sub.add_parser("why", help="show why a package is installed")
     sp.add_argument("package", nargs="?", metavar="package",
                     help="installed package to explain")
+
+    sub.add_parser("doctor", help="check your system for common problems")
 
     return p
 
@@ -483,6 +789,9 @@ def main(argv=None):
 
     elif args.command == "orphans":
         return _cmd_orphans(raw, extra, orphans_confirmed)
+
+    elif args.command == "doctor":
+        return _cmd_doctor()
 
     elif args.command == "why":
         if not args.package:
