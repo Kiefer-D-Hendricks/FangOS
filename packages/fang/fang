@@ -23,7 +23,7 @@ import sys
 import termios
 import urllib.parse
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 DOCTOR_VERSION = "1.0"
 
 # Terminal accents (Kiefer Green-ish)
@@ -448,14 +448,21 @@ def _check_pacman_db():
     return ("ok", "Package database", "no stale locks, no waiting .pacnew files")
 
 
-def _check_sync_age():
+def _sync_age_days():
+    """Days since the newest sync database, or None when never synced."""
     dbs = glob.glob("/var/lib/pacman/sync/*.db")
     if not dbs:
-        return ("warn", "Package databases",
-                "never synced - run: fang update")
+        return None
     import time
     newest = max(os.path.getmtime(f) for f in dbs)
-    days = (time.time() - newest) / 86400
+    return (time.time() - newest) / 86400
+
+
+def _check_sync_age():
+    days = _sync_age_days()
+    if days is None:
+        return ("warn", "Package databases",
+                "never synced - run: fang update")
     if days > 7:
         return ("warn", "Package databases",
                 f"last synced {int(days)} days ago - run: fang update")
@@ -523,7 +530,8 @@ def _check_live_grant():
     return None
 
 
-def _check_exec_bits():
+def _session_bad_paths():
+    """Session program paths that exist but aren't executable."""
     bad = []
     for path in ("/usr/bin/fang", "/usr/bin/fang-gaming-session"):
         if os.path.exists(path) and not os.access(path, os.X_OK):
@@ -542,15 +550,21 @@ def _check_exec_bits():
                         break
         except OSError:
             continue
+    return sorted(set(bad))
+
+
+def _check_exec_bits():
+    bad = _session_bad_paths()
     if bad:
         return ("fail", "Session programs",
-                "not executable: " + ", ".join(sorted(set(bad))) +
+                "not executable: " + ", ".join(bad) +
                 " - the login screen will loop instead of signing you "
-                "in. Fix: sudo chmod +x " + " ".join(sorted(set(bad))))
+                "in. Fix: sudo chmod +x " + " ".join(bad))
     return ("ok", "Session programs", "login session programs are executable")
 
 
-def _check_failed_units():
+def _failed_units():
+    """Names of failed systemd units, or None when systemctl can't say."""
     rc, out = _doctor_run(["systemctl", "--failed", "--no-legend",
                            "--no-pager", "--plain"], timeout=10)
     if rc is None or rc != 0:
@@ -560,6 +574,13 @@ def _check_failed_units():
         toks = [t for t in ln.split() if t != "●"]
         if toks:
             units.append(toks[0])
+    return units
+
+
+def _check_failed_units():
+    units = _failed_units()
+    if units is None:
+        return None
     if units:
         return ("warn", "System services",
                 f"{len(units)} failed unit(s): {', '.join(units[:5])} - "
@@ -567,13 +588,21 @@ def _check_failed_units():
     return ("ok", "System services", "no failed units")
 
 
-def _check_disk():
+def _root_usage():
+    """(percent_used, free_bytes) for /, or None."""
     try:
         u = shutil.disk_usage("/")
     except OSError:
         return None
-    pct = u.used * 100 // max(u.total, 1)
-    free = _human_size(u.free)
+    return (u.used * 100 // max(u.total, 1), u.free)
+
+
+def _check_disk():
+    usage = _root_usage()
+    if usage is None:
+        return None
+    pct, free_b = usage
+    free = _human_size(free_b)
     if pct >= 97:
         return ("fail", "Disk space",
                 f"root filesystem is {pct}% full ({free} free) - clear "
@@ -584,13 +613,20 @@ def _check_disk():
     return ("ok", "Disk space", f"{pct}% used, {free} free")
 
 
-def _check_boot():
+def _small_boot_files():
+    """(kernels, small_kernels, small_initramfs) from /boot."""
     kernels = glob.glob("/boot/vmlinuz-*")
+    small_k = [k for k in kernels if os.path.getsize(k) < 1_000_000]
+    small_i = [i for i in glob.glob("/boot/initramfs-*.img")
+               if os.path.getsize(i) < 1_000_000]
+    return kernels, small_k, small_i
+
+
+def _check_boot():
+    kernels, small_k, small_i = _small_boot_files()
     if not kernels:
         return None
-    small = [k for k in kernels if os.path.getsize(k) < 1_000_000]
-    small += [i for i in glob.glob("/boot/initramfs-*.img")
-              if os.path.getsize(i) < 1_000_000]
+    small = small_k + small_i
     if small:
         return ("warn", "Boot files",
                 "suspiciously small: " + ", ".join(small) +
@@ -607,33 +643,46 @@ def _pkg_version(pacman, args):
     return parts[1] if len(parts) > 1 else None
 
 
-def _check_keyring(pacman):
+def _keyring_state(pacman):
+    """(state, installed, available) for archlinux-keyring.
+
+    state is "missing", "old", "current", or "unknown" (couldn't
+    compare - no sync database yet, most likely).
+    """
     inst = _pkg_version(pacman, ["-Q", "archlinux-keyring"])
     if not inst:
-        return ("warn", "Arch keyring",
-                "archlinux-keyring isn't installed - package signatures "
-                "can't be verified without it")
+        return ("missing", None, None)
     rc, out = _doctor_run([pacman, "-Si", "archlinux-keyring"])
     avail = None
     if rc == 0:
         m = re.search(r"^Version\s*:\s*(\S+)", out, re.M)
         if m:
             avail = m.group(1)
-    if avail and avail != inst:
-        older = None
-        rc, out = _doctor_run(["vercmp", inst, avail])
-        if rc == 0:
-            try:
-                older = int(out.strip()) < 0
-            except ValueError:
-                older = None
-        if older is None:
-            older = True
-        if older:
-            return ("warn", "Arch keyring",
-                    f"keyring is {inst} but the repos have {avail} - an "
-                    "old keyring makes installs fail on signatures. "
-                    "Update it first: sudo pacman -Sy archlinux-keyring")
+    if not avail:
+        return ("unknown", inst, None)
+    if avail == inst:
+        return ("current", inst, avail)
+    rc, out = _doctor_run(["vercmp", inst, avail])
+    if rc == 0:
+        try:
+            return ("old" if int(out.strip()) < 0 else "current",
+                    inst, avail)
+        except ValueError:
+            pass
+    return ("old", inst, avail)
+
+
+def _check_keyring(pacman):
+    state, inst, avail = _keyring_state(pacman)
+    if state == "missing":
+        return ("warn", "Arch keyring",
+                "archlinux-keyring isn't installed - package signatures "
+                "can't be verified without it")
+    if state == "old":
+        return ("warn", "Arch keyring",
+                f"keyring is {inst} but the repos have {avail} - an "
+                "old keyring makes installs fail on signatures. "
+                "Update it first: sudo pacman -Sy archlinux-keyring")
     return ("ok", "Arch keyring", "up to date")
 
 
@@ -742,11 +791,8 @@ def _check_proton_ge():
             "(optional)")
 
 
-def _cmd_doctor():
-    """Check the system for the problems FangOS machines actually hit."""
-    print(f"{BOLD}Fang Doctor v{DOCTOR_VERSION}{RESET}")
-    print("Checking system health...")
-    print()
+def _run_checks():
+    """All doctor checks, in display order. Shared by doctor and fix."""
     pacman = shutil.which("pacman")
     checks = [_check_release()]
     internet = None
@@ -770,6 +816,15 @@ def _cmd_doctor():
     elif pacman:
         checks.append(("info", "Gaming",
                        "Steam not installed - gaming checks skipped"))
+    return checks
+
+
+def _cmd_doctor():
+    """Check the system for the problems FangOS machines actually hit."""
+    print(f"{BOLD}Fang Doctor v{DOCTOR_VERSION}{RESET}")
+    print("Checking system health...")
+    print()
+    checks = _run_checks()
     counts = {"ok": 0, "warn": 0, "fail": 0}
     marks = {"ok": GREEN + "✓" + RESET,
              "warn": YELLOW + "!" + RESET,
@@ -801,6 +856,384 @@ def _cmd_doctor():
     return 0
 
 
+
+
+# ---------------------------------------------------------------- fix
+
+# Hidden flag: carries the fix ids the user already approved into the
+# sudo re-run (same trick as _ORPHANS_CONFIRMED - sudo wipes env vars).
+_FIX_APPLY = "--fang-fix-apply"
+
+
+def _enable_multilib(conf_text):
+    """Uncomment [multilib] and its Include line in pacman.conf text.
+
+    Returns (new_text, changed). Only the multilib section is touched;
+    commented headers of other sections still count as boundaries.
+    """
+    out = []
+    in_multi = False
+    changed = False
+    for ln in conf_text.splitlines():
+        stripped = ln.strip()
+        bare = stripped.lstrip("#").strip()
+        if bare.startswith("["):
+            in_multi = bare.lower() == "[multilib]"
+            if in_multi and stripped.startswith("#"):
+                out.append(bare)
+                changed = True
+                continue
+            out.append(ln)
+            continue
+        if in_multi and bare.lower().startswith("include") \
+                and stripped.startswith("#"):
+            out.append(bare)
+            changed = True
+            continue
+        out.append(ln)
+    return "\n".join(out) + "\n", changed
+
+
+def _invoking_user():
+    """The human at the keyboard (SUDO_USER when running under sudo)."""
+    user = os.environ.get("SUDO_USER")
+    if user:
+        return user
+    try:
+        return pwd.getpwuid(os.getuid()).pw_name
+    except Exception:
+        return ""
+
+
+def _fixable_issues(pacman):
+    """Problems fang can repair itself, with their repair plans.
+
+    Each issue: id, title, plan (one line for the menu), apply - a
+    callable run as root returning (ok, message). Detection mirrors
+    the doctor checks but keeps the details the repairs need.
+    """
+    issues = []
+
+    if os.path.exists("/var/lib/pacman/db.lck"):
+        def apply_lock():
+            rc, _ = _doctor_run(["pgrep", "-x", "pacman"])
+            if rc == 0:
+                return (False, "a pacman process is running right now "
+                        "- not touching the lock")
+            try:
+                os.remove("/var/lib/pacman/db.lck")
+            except OSError as e:
+                return (False, f"couldn't remove the lock: {e}")
+            return (True, "stale pacman lock removed")
+        issues.append({"id": "stale-lock", "title": "Stale pacman lock",
+                       "plan": "remove /var/lib/pacman/db.lck (after "
+                       "confirming no pacman is running)",
+                       "apply": apply_lock})
+
+    rc, out = _doctor_run([pacman, "-Qq"])
+    lib32 = [p for p in out.splitlines() if p.startswith("lib32-")] \
+        if rc == 0 else []
+    conf = None
+    try:
+        with open("/etc/pacman.conf") as f:
+            conf = f.read()
+    except OSError:
+        pass
+    if conf is not None and lib32 and not _multilib_enabled(conf):
+        def apply_multilib():
+            path = "/etc/pacman.conf"
+            with open(path) as f:
+                text = f.read()
+            new, changed = _enable_multilib(text)
+            if not changed:
+                return (False, "multilib was already enabled by the "
+                        "time the fix ran - nothing changed")
+            shutil.copy2(path, path + ".fang-bak")
+            with open(path, "w") as f:
+                f.write(new)
+            if _run_pacman(["-Sy", "--noconfirm"]) != 0:
+                return (False, "multilib is enabled but the database "
+                        "sync failed - run: fang update")
+            return (True, "multilib enabled (backup saved as "
+                    "/etc/pacman.conf.fang-bak) and databases synced")
+        issues.append({"id": "multilib", "title": "Multilib disabled",
+                       "plan": f"uncomment [multilib] in /etc/pacman.conf "
+                       f"({len(lib32)} lib32 packages need it), back the "
+                       "file up first, then sync the databases",
+                       "apply": apply_multilib})
+
+    state, inst, avail = _keyring_state(pacman)
+    if state == "old":
+        def apply_keyring():
+            if _run_pacman(["-Sy", "--noconfirm",
+                            "archlinux-keyring"]) != 0:
+                return (False, "the keyring update failed - try: "
+                        "sudo pacman -Sy archlinux-keyring")
+            return (True, f"archlinux-keyring updated to {avail}")
+        issues.append({"id": "keyring", "title": "Arch keyring out of date",
+                       "plan": f"update archlinux-keyring ({inst} "
+                       f"-> {avail}) before anything else trips on "
+                       "signatures",
+                       "apply": apply_keyring})
+
+    days = _sync_age_days()
+    if days is None or days > 7:
+        def apply_sync():
+            if _run_pacman(["-Sy", "--noconfirm"]) != 0:
+                return (False, "the sync failed - check your "
+                        "connection and mirrors")
+            return (True, "package databases synced")
+        when = "never been synced" if days is None else \
+            f"last synced {int(days)} days ago"
+        issues.append({"id": "sync", "title": "Package databases stale",
+                       "plan": f"sync the package databases ({when})",
+                       "apply": apply_sync})
+
+    text = _sudoers_text()
+    if text and _invoking_user() not in ("", "root", "fang"):
+        user = _invoking_user()
+        rc, groups = _doctor_run(["id", "-nG", user])
+        wheel_rule = any(ln.strip().startswith("%wheel")
+                         for ln in text.splitlines())
+        if rc == 0 and "wheel" in groups.split() and not wheel_rule:
+            def apply_wheel():
+                path = "/etc/sudoers.d/10-wheel"
+                with open(path, "w") as f:
+                    f.write("%wheel ALL=(ALL:ALL) ALL\n")
+                os.chmod(path, 0o440)
+                visudo = shutil.which("visudo")
+                if visudo:
+                    rc2, _ = _doctor_run([visudo, "-cf", path])
+                    if rc2 != 0:
+                        os.remove(path)
+                        return (False, "the new sudoers file didn't "
+                                "validate, so I removed it again - "
+                                "no change made")
+                return (True, "wheel users can now sudo "
+                        "(/etc/sudoers.d/10-wheel created)")
+            issues.append({"id": "wheel-rule",
+                           "title": "wheel group has no sudo rule",
+                           "plan": "create /etc/sudoers.d/10-wheel "
+                           "granting wheel sudo access (validated "
+                           "with visudo before it counts)",
+                           "apply": apply_wheel})
+
+    if _invoking_user() not in ("", "fang") \
+            and os.path.exists("/etc/sudoers.d/00-fang"):
+        def apply_grant():
+            try:
+                os.remove("/etc/sudoers.d/00-fang")
+            except OSError as e:
+                return (False, f"couldn't remove it: {e}")
+            return (True, "live session's passwordless sudo file removed")
+        issues.append({"id": "live-grant",
+                       "title": "Live sudo grant left over",
+                       "plan": "remove /etc/sudoers.d/00-fang (the live "
+                       "session's passwordless sudo - it should have "
+                       "been cleaned up at install)",
+                       "apply": apply_grant})
+
+    bad = _session_bad_paths()
+    if bad:
+        def apply_exec():
+            for p in bad:
+                os.chmod(p, os.stat(p).st_mode | 0o111)
+            still = _session_bad_paths()
+            if still:
+                return (False, "still not executable: "
+                        + ", ".join(still))
+            return (True, "made executable: " + ", ".join(bad))
+        issues.append({"id": "session-exec",
+                       "title": "Session programs not executable",
+                       "plan": "chmod +x " + ", ".join(bad) +
+                       " (a non-executable session makes the login "
+                       "screen loop)",
+                       "apply": apply_exec})
+
+    _, _, small_i = _small_boot_files()
+    if small_i:
+        def apply_initramfs():
+            rc, _ = _doctor_run(["mkinitcpio", "-P"], timeout=600)
+            if rc != 0:
+                return (False, "mkinitcpio failed - look at its output "
+                        "with: sudo mkinitcpio -P")
+            _, _, still = _small_boot_files()
+            if still:
+                return (False, "rebuilt, but still small: "
+                        + ", ".join(still))
+            return (True, "initramfs images rebuilt at full size")
+        issues.append({"id": "initramfs",
+                       "title": "Initramfs suspiciously small",
+                       "plan": "rebuild the initramfs images with "
+                       "mkinitcpio -P (" + ", ".join(small_i) + ")",
+                       "apply": apply_initramfs})
+
+    orphans = _get_orphans()
+    if orphans:
+        def apply_orphans():
+            if _run_pacman(["-Rs", "--noconfirm"] + orphans) != 0:
+                return (False, "orphan removal failed - see pacman's "
+                        "output above")
+            return (True, f"removed {len(orphans)} orphan package(s)")
+        issues.append({"id": "orphans", "title": "Orphan packages",
+                       "plan": f"remove {len(orphans)} orphan "
+                       "package(s): " + ", ".join(orphans[:6]) +
+                       ("..." if len(orphans) > 6 else ""),
+                       "apply": apply_orphans})
+
+    units = _failed_units()
+    if units:
+        def apply_reset():
+            rc, _ = _doctor_run(["systemctl", "reset-failed"])
+            if rc != 0:
+                return (False, "systemctl reset-failed failed")
+            return (True, "failed state cleared for: "
+                    + ", ".join(units[:5]))
+        issues.append({"id": "reset-failed",
+                       "title": "Failed systemd units",
+                       "plan": "clear the failed state with systemctl "
+                       "reset-failed (" + ", ".join(units[:3]) +
+                       ") - this clears the flag, it doesn't fix the "
+                       "cause",
+                       "apply": apply_reset})
+
+    usage = _root_usage()
+    if usage and usage[0] >= 90:
+        def apply_cache():
+            cache_dir = "/var/cache/pacman/pkg"
+            before = _dir_size(cache_dir)
+            if _run_pacman(["-Sc", "--noconfirm"]) != 0:
+                return (False, "the cache clean failed")
+            freed = max(0, before - _dir_size(cache_dir))
+            return (True, f"package cache cleared, "
+                    f"freed {_human_size(freed)}")
+        issues.append({"id": "cache-clean", "title": "Disk nearly full",
+                       "plan": f"clear the pacman package cache "
+                       f"(root filesystem is {usage[0]}% full)",
+                       "apply": apply_cache})
+
+    def ver(pkg):
+        rc, out = _doctor_run([pacman, "-Q", pkg])
+        if rc != 0:
+            return None
+        parts = out.split()
+        return parts[1] if len(parts) > 1 else None
+    a, b = ver("libffi"), ver("lib32-libffi")
+    if a and b and a != b:
+        def apply_update():
+            if _run_pacman(["-Syu", "--noconfirm"]) != 0:
+                return (False, "the full update didn't finish - run "
+                        "fang update and watch what it says")
+            return (True, "full system update completed - library "
+                    "versions are back in step")
+        issues.append({"id": "partial-upgrade",
+                       "title": "Partial upgrade (libffi mismatch)",
+                       "plan": f"run a full system update - libffi is "
+                       f"{a} but lib32-libffi is {b}, and only a full "
+                       "update lines them back up",
+                       "apply": apply_update})
+
+    return issues
+
+
+_FIXABLE_TITLES = {"Multilib", "Arch keyring", "Partial upgrade",
+                   "Package databases", "Orphan packages", "sudo",
+                   "Install cleanup", "Session programs",
+                   "System services", "Disk space", "Boot files"}
+
+
+def _manual_items(checks):
+    """Doctor findings fang won't touch automatically."""
+    manual = []
+    for check in checks:
+        if check is None:
+            continue
+        status, title, detail = check
+        if status not in ("warn", "fail"):
+            continue
+        if title == "Package database" and ".pacnew" in detail:
+            manual.append((title, "merge the .pacnew files with "
+                           "pacdiff - config merges need human eyes"))
+        elif title == "Boot files" and "vmlinuz" in detail:
+            manual.append((title, "reinstall the kernel package "
+                           "(fang install linux) - a truncated kernel "
+                           "isn't something to patch over"))
+        elif title not in _FIXABLE_TITLES:
+            manual.append((title, detail))
+    return manual
+
+
+def _cmd_fix(dry_run=False):
+    """Fix what fang doctor finds - each repair only with a yes."""
+    print(f"{BOLD}Fang Fix{RESET}")
+    print("Running the doctor's checks first...")
+    print()
+    checks = _run_checks()
+    problems = [c for c in checks if c and c[0] in ("warn", "fail")]
+    if not problems:
+        print(GREEN + BOLD + "Nothing to fix - the doctor says "
+              "you're healthy." + RESET)
+        return 0
+    pacman = shutil.which("pacman")
+    issues = _fixable_issues(pacman) if pacman else []
+    manual = _manual_items(checks)
+    if issues:
+        print(f"{BOLD}I can fix these:{RESET}")
+        for n, iss in enumerate(issues, 1):
+            print(f"  {n}. {BOLD}{iss['title']}{RESET} - {iss['plan']}")
+    if manual:
+        print(f"\n{BOLD}These need a human:{RESET}")
+        for title, detail in manual:
+            print(f"  • {title} - {detail}")
+    if not issues:
+        print("\nNothing here is safe to fix automatically.")
+        return 0
+    if dry_run:
+        print("\nDry run - nothing was changed.")
+        return 0
+    print()
+    chosen = []
+    for iss in issues:
+        if _prompt_yes_no(f"{GREEN}Fix '{iss['title']}'? [y/N]{RESET} "):
+            chosen.append(iss["id"])
+        else:
+            print(f"  Left it: {iss['title']}")
+    if not chosen:
+        print("Nothing changed.")
+        return 0
+    if os.geteuid() != 0:
+        sudo = shutil.which("sudo")
+        if not sudo:
+            sys.exit("fang: these fixes need root, and sudo isn't "
+                     "available.")
+        print("Handing the approved fixes to sudo...")
+        os.execvp(sudo, [sudo, sys.executable or "python3",
+                         os.path.abspath(__file__), "fix",
+                         _FIX_APPLY, ",".join(chosen)])
+    return _cmd_fix_apply(chosen)
+
+
+def _cmd_fix_apply(ids):
+    """Apply previously approved fixes. Runs as root."""
+    if os.geteuid() != 0:
+        ensure_root(sys.argv[1:])
+    pacman = shutil.which("pacman")
+    if not pacman:
+        sys.exit("fang: couldn't find pacman.")
+    issues = {i["id"]: i for i in _fixable_issues(pacman)}
+    for fid in ids:
+        iss = issues.get(fid)
+        if not iss:
+            print(f"  - {fid}: no longer detected - skipped")
+            continue
+        print(f"{BOLD}Fixing: {iss['title']}{RESET}")
+        ok, msg = iss["apply"]()
+        mark = GREEN + "✓" + RESET if ok else RED + "✗" + RESET
+        print(f"  {mark} {msg}")
+    print()
+    print("Re-checking the system...")
+    print()
+    return _cmd_doctor()
 
 def _cmd_clean():
     """Clear the pacman package cache and report the freed space."""
@@ -870,6 +1303,10 @@ def build_parser():
 
     sub.add_parser("doctor", help="check your system for common problems")
 
+    sp = sub.add_parser("fix", help="fix what fang doctor finds (asks first)")
+    sp.add_argument("--dry-run", action="store_true",
+                    help="show what would be fixed, change nothing")
+
     return p
 
 
@@ -877,6 +1314,14 @@ def main(argv=None):
     raw = list(sys.argv[1:]) if argv is None else list(argv)
     orphans_confirmed = _ORPHANS_CONFIRMED in raw
     raw = [arg for arg in raw if arg != _ORPHANS_CONFIRMED]
+    fix_apply_ids = None
+    if _FIX_APPLY in raw:
+        i = raw.index(_FIX_APPLY)
+        if i + 1 < len(raw):
+            fix_apply_ids = [s for s in raw[i + 1].split(",") if s]
+            raw = raw[:i] + raw[i + 2:]
+        else:
+            raw = [a for a in raw if a != _FIX_APPLY]
 
     parser = build_parser()
     args, extra = parser.parse_known_args(raw)
@@ -950,6 +1395,11 @@ def main(argv=None):
 
     elif args.command == "doctor":
         return _cmd_doctor()
+
+    elif args.command == "fix":
+        if fix_apply_ids is not None:
+            return _cmd_fix_apply(fix_apply_ids)
+        return _cmd_fix(dry_run=args.dry_run)
 
     elif args.command == "why":
         if not args.package:

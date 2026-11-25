@@ -14,6 +14,7 @@ complete -c fang -f -n '__fish_use_subcommand' -a clean -d 'Clear the pacman pac
 complete -c fang -f -n '__fish_use_subcommand' -a orphans -d 'List orphaned packages'
 complete -c fang -f -n '__fish_use_subcommand' -a why -d 'Show why a package is installed'
 complete -c fang -f -n '__fish_use_subcommand' -a doctor -d 'Check your system for common problems'
+complete -c fang -f -n '__fish_use_subcommand' -a fix -d 'Fix what fang doctor finds'
 
 # Top-level flags.
 complete -c fang -f -n '__fish_use_subcommand' -s h -l help -d 'Show help and exit'

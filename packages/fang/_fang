@@ -22,6 +22,7 @@ _fang() {
         'orphans:List orphaned packages'
         'why:Show why a package is installed'
         'doctor:Check your system for common problems'
+        'fix:Fix what fang doctor finds'
     )
 
     _arguments \
