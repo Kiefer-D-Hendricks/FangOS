@@ -16,12 +16,15 @@ import pty
 import re
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
 import termios
+import urllib.parse
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
+DOCTOR_VERSION = "1.0"
 
 # Terminal accents (Kiefer Green-ish)
 GREEN = "\033[32m"
@@ -596,22 +599,177 @@ def _check_boot():
             f"{len(kernels)} kernel image(s), all sized normally")
 
 
+def _pkg_version(pacman, args):
+    rc, out = _doctor_run([pacman] + args)
+    if rc != 0:
+        return None
+    parts = out.split()
+    return parts[1] if len(parts) > 1 else None
+
+
+def _check_keyring(pacman):
+    inst = _pkg_version(pacman, ["-Q", "archlinux-keyring"])
+    if not inst:
+        return ("warn", "Arch keyring",
+                "archlinux-keyring isn't installed - package signatures "
+                "can't be verified without it")
+    rc, out = _doctor_run([pacman, "-Si", "archlinux-keyring"])
+    avail = None
+    if rc == 0:
+        m = re.search(r"^Version\s*:\s*(\S+)", out, re.M)
+        if m:
+            avail = m.group(1)
+    if avail and avail != inst:
+        older = None
+        rc, out = _doctor_run(["vercmp", inst, avail])
+        if rc == 0:
+            try:
+                older = int(out.strip()) < 0
+            except ValueError:
+                older = None
+        if older is None:
+            older = True
+        if older:
+            return ("warn", "Arch keyring",
+                    f"keyring is {inst} but the repos have {avail} - an "
+                    "old keyring makes installs fail on signatures. "
+                    "Update it first: sudo pacman -Sy archlinux-keyring")
+    return ("ok", "Arch keyring", "up to date")
+
+
+def _check_internet():
+    try:
+        socket.create_connection(("archlinux.org", 443), timeout=4).close()
+        return ("ok", "Internet connection", "available")
+    except OSError:
+        return ("warn", "Internet connection",
+                "couldn't reach archlinux.org - updates and installs "
+                "need a connection")
+
+
+def _mirror_hosts(text, limit=3):
+    hosts = []
+    for ln in text.splitlines():
+        ln = ln.strip()
+        if ln.lower().startswith("server ="):
+            url = ln.split("=", 1)[1].strip().split()[0]
+            url = url.replace("$repo", "core").replace("$arch", "x86_64")
+            p = urllib.parse.urlparse(url)
+            if p.hostname:
+                hosts.append((p.hostname,
+                              p.port or (443 if p.scheme == "https" else 80)))
+        if len(hosts) >= limit:
+            break
+    return hosts
+
+
+def _check_mirrors():
+    try:
+        with open("/etc/pacman.d/mirrorlist") as f:
+            text = f.read()
+    except OSError:
+        return None
+    hosts = _mirror_hosts(text)
+    if not hosts:
+        return None
+    for host, port in hosts:
+        try:
+            socket.create_connection((host, port), timeout=4).close()
+            return ("ok", "Mirrors", f"responding normally ({host})")
+        except OSError:
+            continue
+    return ("warn", "Mirrors",
+            "none of your top mirrors answered - updates may crawl or "
+            "fail; take a look at /etc/pacman.d/mirrorlist")
+
+
+def _check_orphans(pacman):
+    rc, out = _doctor_run([pacman, "-Qdtq"])
+    if rc not in (0, 1):
+        return None
+    pkgs = [p for p in out.splitlines() if p.strip()]
+    if pkgs:
+        return ("warn", "Orphan packages",
+                f"{len(pkgs)} orphan package(s) detected - review them "
+                "with: fang orphans")
+    return ("ok", "Orphan packages", "none - everything installed has a job")
+
+
+def _steam_present(pacman):
+    if shutil.which("steam"):
+        return True
+    rc, _ = _doctor_run([pacman, "-Q", "steam"])
+    if rc == 0:
+        return True
+    return os.path.isdir(os.path.expanduser(
+        "~/.var/app/com.valvesoftware.Steam"))
+
+
+def _check_vulkan(pacman):
+    vi = shutil.which("vulkaninfo")
+    if vi:
+        rc, out = _doctor_run([vi, "--summary"], timeout=10)
+        if rc == 0:
+            m = re.search(r"deviceName\s*=\s*(.+)", out)
+            if m:
+                return ("ok", "Vulkan", f"working ({m.group(1).strip()})")
+            return ("ok", "Vulkan", "working")
+    rc, _ = _doctor_run([pacman, "-Q", "vulkan-icd-loader"])
+    drivers = ("vulkan-radeon", "vulkan-intel", "vulkan-nouveau",
+               "nvidia-utils")
+    if rc == 0 and any(_doctor_run([pacman, "-Q", d])[0] == 0
+                       for d in drivers):
+        return ("ok", "Vulkan",
+                "loader and driver packages installed (vulkaninfo not "
+                "present for a live test)")
+    return ("warn", "Vulkan",
+            "couldn't find a working Vulkan setup - Steam games may "
+            "not run; check your graphics driver")
+
+
+def _check_proton_ge():
+    homes = [os.path.expanduser("~/.steam/steam/compatibilitytools.d"),
+             os.path.expanduser("~/.local/share/Steam/compatibilitytools.d"),
+             "/usr/share/steam/compatibilitytools.d"]
+    for d in homes:
+        for p in glob.glob(os.path.join(d, "*")):
+            name = os.path.basename(p).lower()
+            if "proton" in name and "ge" in name:
+                return ("ok", "Proton-GE",
+                        f"installed ({os.path.basename(p)})")
+    return ("warn", "Proton-GE",
+            "not installed - some Steam games run better with it "
+            "(optional)")
+
+
 def _cmd_doctor():
     """Check the system for the problems FangOS machines actually hit."""
-    print(f"{BOLD}FangOS Doctor{RESET} - fang {VERSION}")
-    print("Checking your system...")
+    print(f"{BOLD}Fang Doctor v{DOCTOR_VERSION}{RESET}")
+    print("Checking system health...")
     print()
     pacman = shutil.which("pacman")
     checks = [_check_release()]
+    internet = None
     if pacman:
-        checks += [_check_multilib(pacman), _check_partial_upgrade(pacman),
-                   _check_pacman_db(), _check_sync_age()]
+        checks += [_check_pacman_db(), _check_keyring(pacman),
+                   _check_multilib(pacman), _check_partial_upgrade(pacman)]
+        internet = _check_internet()
+        checks.append(internet)
+        if internet[0] == "ok":
+            checks.append(_check_mirrors())
+        checks += [_check_sync_age(), _check_orphans(pacman)]
     else:
         checks.append(("fail", "pacman",
                        "pacman not found - fang doctor expects an "
                        "Arch-based system"))
     checks += [_check_sudo(), _check_live_grant(), _check_exec_bits(),
                _check_failed_units(), _check_disk(), _check_boot()]
+    if pacman and _steam_present(pacman):
+        checks.append(("ok", "Steam", "detected"))
+        checks += [_check_vulkan(pacman), _check_proton_ge()]
+    elif pacman:
+        checks.append(("info", "Gaming",
+                       "Steam not installed - gaming checks skipped"))
     counts = {"ok": 0, "warn": 0, "fail": 0}
     marks = {"ok": GREEN + "✓" + RESET,
              "warn": YELLOW + "!" + RESET,
@@ -629,19 +787,19 @@ def _cmd_doctor():
             line += f" - {detail}"
         print(line)
     print()
-    total = counts["ok"] + counts["warn"] + counts["fail"]
-    print(f"{counts['ok']} passed, {counts['warn']} warning(s), "
-          f"{counts['fail']} problem(s), out of {total} checks.")
+    print("Diagnosis complete.")
     if counts["fail"]:
-        print(RED + "Some problems need fixing - each one above "
-              "says how." + RESET)
+        print(RED + BOLD + "System status: NEEDS ATTENTION "
+              f"({counts['fail']} problem(s) - each one above says how "
+              "to fix it)" + RESET)
         return 1
     if counts["warn"]:
-        print(YELLOW + "No deal-breakers, but a few things above are "
-              "worth a look." + RESET)
+        print(YELLOW + BOLD + "System status: HEALTHY, WITH WARNINGS "
+              f"({counts['warn']} worth a look)" + RESET)
         return 0
-    print(GREEN + BOLD + "Your system is ready to fang." + RESET)
+    print(GREEN + BOLD + "System status: HEALTHY" + RESET)
     return 0
+
 
 
 def _cmd_clean():
