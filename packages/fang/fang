@@ -8,8 +8,10 @@ handle the Arch User Repository the same friendly way.
 """
 
 import argparse
+import datetime
 import fcntl
 import glob
+import json
 import pwd
 import os
 import pty
@@ -17,14 +19,19 @@ import re
 import shutil
 import signal
 import socket
+import ssl
 import struct
 import subprocess
 import sys
+import tempfile
 import termios
+import time
+import urllib.error
 import urllib.parse
+import urllib.request
 
-VERSION = "0.7.0"
-DOCTOR_VERSION = "1.0"
+VERSION = "0.8.0"
+DOCTOR_VERSION = "1.1"
 
 # Terminal accents (Kiefer Green-ish)
 GREEN = "\033[32m"
@@ -819,13 +826,8 @@ def _run_checks():
     return checks
 
 
-def _cmd_doctor():
-    """Check the system for the problems FangOS machines actually hit."""
-    print(f"{BOLD}Fang Doctor v{DOCTOR_VERSION}{RESET}")
-    print("Checking system health...")
-    print()
-    checks = _run_checks()
-    counts = {"ok": 0, "warn": 0, "fail": 0}
+def _print_checks(checks, counts):
+    """Print check tuples, tallying ok/warn/fail into counts."""
     marks = {"ok": GREEN + "✓" + RESET,
              "warn": YELLOW + "!" + RESET,
              "fail": RED + "✗" + RESET}
@@ -841,6 +843,21 @@ def _cmd_doctor():
         if detail:
             line += f" - {detail}"
         print(line)
+
+
+def _cmd_doctor(deep=False):
+    """Check the system for the problems FangOS machines actually hit."""
+    print(f"{BOLD}Fang Doctor v{DOCTOR_VERSION}{RESET}")
+    print("Checking system health...")
+    print()
+    counts = {"ok": 0, "warn": 0, "fail": 0}
+    _print_checks(_run_checks(), counts)
+    if deep:
+        print()
+        print(f"{BOLD}Deep checks (--deep): slower, nosier, thorough"
+              f"{RESET}")
+        print()
+        _print_checks(_run_deep_checks(), counts)
     print()
     print("Diagnosis complete.")
     if counts["fail"]:
@@ -855,6 +872,822 @@ def _cmd_doctor():
     print(GREEN + BOLD + "System status: HEALTHY" + RESET)
     return 0
 
+
+
+# ------------------------------------------------------- doctor --deep
+#
+# The deep suite: slower, nosier checks for boxes that matter (servers,
+# the fleet, anything whose backups are worth proving). Every check
+# degrades to a friendly "info" skip when its subsystem isn't on the
+# machine - deep doctor runs anywhere, it just has less to say on a
+# plain laptop. Read-only, all of it: deep doctor diagnoses, it never
+# treats.
+
+_DEEP_PSEUDO_FS = {"proc", "sysfs", "devtmpfs", "devpts", "tmpfs",
+                   "cgroup", "cgroup2", "overlay", "squashfs", "mqueue",
+                   "debugfs", "tracefs", "securityfs", "pstore", "bpf",
+                   "configfs", "fusectl", "hugetlbfs", "ramfs", "autofs",
+                   "binfmt_misc", "efivarfs", "nsfs"}
+
+
+def _deep_safe(title, fn, *args):
+    """Run one deep check; a check that blows up becomes an info skip.
+
+    Deep checks poke at optional subsystems with sharp edges - one bad
+    check must never take the whole exam down with it.
+    """
+    try:
+        return fn(*args)
+    except Exception:
+        return ("info", title,
+                "this check tripped over itself and sat down - skipped")
+
+
+def _flatten_deep(checks, result):
+    """Append a deep check result (tuple, list of tuples, or None)."""
+    if result is None:
+        return
+    if isinstance(result, list):
+        checks.extend(c for c in result if c)
+    else:
+        checks.append(result)
+
+
+def _mounts():
+    """[(device, mountpoint, fstype, {options})] from /proc/mounts."""
+    out = []
+    try:
+        with open("/proc/mounts") as f:
+            for ln in f:
+                parts = ln.split()
+                if len(parts) < 4:
+                    continue
+                mp = parts[1].replace("\\040", " ")
+                out.append((parts[0], mp, parts[2],
+                            set(parts[3].split(","))))
+    except OSError:
+        pass
+    return out
+
+
+def _age_text(seconds):
+    """Rough human age for a span of seconds: '45m', '3h', '2d 4h'."""
+    seconds = max(int(seconds), 0)
+    if seconds < 3600:
+        return f"{max(seconds // 60, 1)}m"
+    if seconds < 86400:
+        return f"{seconds // 3600}h"
+    return f"{seconds // 86400}d {(seconds % 86400) // 3600}h"
+
+
+def _since_24h():
+    """Timestamp string for journalctl --since, 24 hours back."""
+    when = datetime.datetime.now() - datetime.timedelta(hours=24)
+    return when.strftime("%Y-%m-%d %H:%M:%S")
+
+
+_FS_ERROR_PATTERNS = [
+    (re.compile(r"EXT4-fs error"), "ext4 errors"),
+    (re.compile(r"BTRFS error"), "btrfs errors"),
+    (re.compile(r"XFS.*(error|corrupt)", re.I), "XFS errors"),
+    (re.compile(r"Buffer I/O error"), "I/O errors"),
+    (re.compile(r"remount.*read-only", re.I), "read-only remounts"),
+]
+
+
+def _deep_check_fs_integrity():
+    root = next((m for m in _mounts() if m[1] == "/"), None)
+    if root and "ro" in root[3] and "rw" not in root[3]:
+        return ("fail", "Filesystem integrity",
+                "the root filesystem is mounted READ-ONLY - the system "
+                "is limping; find out why before anything else")
+    hits = []
+    if shutil.which("journalctl"):
+        _, out = _doctor_run(
+            ["journalctl", "-k", "--since", _since_24h(), "--no-pager",
+             "-o", "cat", "-n", "1500"], timeout=20)
+        for pat, label in _FS_ERROR_PATTERNS:
+            n = len(pat.findall(out))
+            if n:
+                hits.append(f"{n} {label}")
+    if hits:
+        return ("warn", "Filesystem integrity",
+                "kernel log shows " + ", ".join(hits) +
+                " in the last 24h - a drive or cable may be unhappy")
+    return ("ok", "Filesystem integrity",
+            "root mounted read-write, no filesystem errors in the "
+            "last day's kernel log")
+
+
+def _deep_check_smart():
+    smartctl = shutil.which("smartctl")
+    if not smartctl:
+        return ("info", "Drive health (SMART)",
+                "smartctl isn't installed - drive health not checked "
+                "(the smartmontools package has it)")
+    _, out = _doctor_run([smartctl, "--scan"], timeout=10)
+    drives = []
+    for ln in out.splitlines():
+        parts = ln.split()
+        if parts and parts[0].startswith("/dev/"):
+            drives.append(parts[0])
+    if not drives:
+        return ("info", "Drive health (SMART)",
+                "smartctl can't see any drives from here - it usually "
+                "needs root to have a proper look")
+    sick, healthy, unreadable = [], 0, 0
+    for dev in drives[:8]:
+        _, out = _doctor_run([smartctl, "-H", dev], timeout=10)
+        if "FAILED" in out:
+            sick.append(dev)
+        elif "PASSED" in out or "SMART Health Status: OK" in out:
+            healthy += 1
+        else:
+            unreadable += 1
+    if sick:
+        return ("fail", "Drive health (SMART)",
+                "FAILING drive(s): " + ", ".join(sick) +
+                " - back up first, replace soon, in that order")
+    if healthy:
+        extra = f", {unreadable} unreadable" if unreadable else ""
+        return ("ok", "Drive health (SMART)",
+                f"{healthy} drive(s) report PASSED{extra} - nobody's "
+                "dying today")
+    return ("info", "Drive health (SMART)",
+            "couldn't read any drive's health - smartctl usually "
+            "needs root for this")
+
+
+def _deep_check_raid():
+    found, problems = [], []
+    try:
+        with open("/proc/mdstat") as f:
+            mdstat = f.read()
+    except OSError:
+        mdstat = ""
+    arrays = re.findall(r"^md\S* :", mdstat, re.M)
+    if arrays:
+        found.append(f"{len(arrays)} md array(s)")
+        for m in re.finditer(r"^md\S* :.*\n.*\[([U_]+)\]", mdstat,
+                             re.M):
+            if "_" in m.group(1):
+                problems.append("an md array is DEGRADED (a drive is "
+                                "missing from it)")
+        if "resync" in mdstat or "recovery" in mdstat:
+            found.append("one of them resyncing")
+    if shutil.which("zpool"):
+        rc, out = _doctor_run(["zpool", "status", "-x"], timeout=10)
+        if rc == 0 and "all pools are healthy" in out:
+            found.append("ZFS pool(s) healthy")
+        elif rc == 0 and out.strip():
+            problems.append("ZFS says: " +
+                            out.strip().splitlines()[0])
+    if any(m[2] == "btrfs" for m in _mounts()):
+        found.append("btrfs volume(s) mounted (their errors surface "
+                     "in the filesystem check)")
+    if problems:
+        return ("fail", "RAID / ZFS", "; ".join(problems))
+    if found:
+        return ("ok", "RAID / ZFS", ", ".join(found))
+    return ("info", "RAID / ZFS",
+            "no md arrays, ZFS pools, or btrfs volumes on this box")
+
+
+def _deep_check_containers():
+    results = []
+    docker = shutil.which("docker")
+    if not docker:
+        results.append(("info", "Containers",
+                        "docker isn't installed - no containers to "
+                        "inspect"))
+    else:
+        rc, out = _doctor_run(
+            [docker, "ps", "-a", "--format", "{{.Names}}\t{{.Status}}"],
+            timeout=15)
+        if rc != 0:
+            results.append(("info", "Containers",
+                            "docker is installed but not answering "
+                            "from here (daemon down, or this user "
+                            "can't talk to it)"))
+        else:
+            rows = [ln.split("\t") for ln in out.splitlines()
+                    if "\t" in ln]
+            bad = [name for name, status in rows
+                   if "Restarting" in status or "Dead" in status
+                   or "(unhealthy)" in status]
+            up = sum(1 for _, status in rows
+                     if status.startswith("Up"))
+            if bad:
+                results.append(("warn", "Containers",
+                                "unhappy container(s): " +
+                                ", ".join(bad[:5]) +
+                                " - docker ps tells the story"))
+            elif rows:
+                results.append(("ok", "Containers",
+                                f"{up} of {len(rows)} container(s) up, "
+                                "none restarting or dead"))
+            else:
+                results.append(("ok", "Containers",
+                                "docker is up, nothing running in it"))
+    kubectl = shutil.which("kubectl")
+    if kubectl:
+        rc, out = _doctor_run([kubectl, "get", "nodes", "--no-headers"],
+                              timeout=10)
+        if rc == 0 and out.strip():
+            nodes = out.strip().splitlines()
+            notready = [n.split()[0] for n in nodes
+                        if "NotReady" in n]
+            if notready:
+                results.append(("warn", "Kubernetes",
+                                "node(s) NotReady: " +
+                                ", ".join(notready[:5])))
+            else:
+                results.append(("ok", "Kubernetes",
+                                f"{len(nodes)} node(s), all Ready"))
+        else:
+            results.append(("info", "Kubernetes",
+                            "kubectl is here but no cluster answered"))
+    return results
+
+
+def _deep_check_network():
+    notes, problems = [], []
+    gateway = None
+    if shutil.which("ip"):
+        _, out = _doctor_run(["ip", "route", "show", "default"],
+                             timeout=5)
+        m = re.search(r"default via (\S+)", out)
+        if m:
+            gateway = m.group(1)
+    if gateway:
+        if shutil.which("ping"):
+            rc, _ = _doctor_run(["ping", "-c", "1", "-W", "2", gateway],
+                                timeout=6)
+            if rc == 0:
+                notes.append(f"gateway {gateway} answers")
+            else:
+                problems.append(f"gateway {gateway} didn't answer a "
+                                "ping (not always a problem)")
+        else:
+            notes.append(f"gateway is {gateway} (no ping here to test "
+                         "it with)")
+    # The basic check already knocked on archlinux.org; this one tries
+    # a second, independent door.
+    try:
+        socket.create_connection(("1.1.1.1", 443), timeout=4).close()
+        notes.append("1.1.1.1 reachable")
+    except OSError:
+        problems.append("couldn't reach 1.1.1.1")
+    tailscale = shutil.which("tailscale")
+    if tailscale:
+        rc, out = _doctor_run([tailscale, "status", "--json"],
+                              timeout=10)
+        state = None
+        try:
+            state = json.loads(out).get("BackendState")
+        except ValueError:
+            pass
+        if state == "Running":
+            notes.append("tailscale is up")
+        elif rc == 0:
+            problems.append("tailscale is installed but its state is "
+                            f"{state or 'unknown'}")
+    if not notes and not problems:
+        return ("info", "Network (deep)", "nothing testable from here")
+    if problems:
+        return ("warn", "Network (deep)", "; ".join(notes + problems))
+    return ("ok", "Network (deep)", "; ".join(notes))
+
+
+_FLEET_DNS_NAMES = ["fangnet.me", "thehancockclarion.com",
+                    "yellowbanksaa.org"]
+
+
+def _fleet_present():
+    """True when this box carries any of the FangNet fleet's dirs."""
+    home = os.path.expanduser("~")
+    markers = ["fangnet.me", "clarion-api", "clarion.fangnet.me",
+               "owensboroaa.fangnet.me", "clarion-cloud",
+               "offsite-backup"]
+    return any(os.path.exists(os.path.join(home, m)) for m in markers)
+
+
+def _deep_dns():
+    """Resolve the check names. Returns (result, [resolved names])."""
+    names = ["one.one.one.one"]
+    if _fleet_present():
+        names = _FLEET_DNS_NAMES + names
+    resolved, failed = [], []
+    for name in names:
+        try:
+            socket.getaddrinfo(name, 443)
+            resolved.append(name)
+        except OSError:
+            failed.append(name)
+    if failed and resolved:
+        return (("warn", "DNS",
+                 "couldn't resolve: " + ", ".join(failed) +
+                 " (the rest resolved fine)"), resolved)
+    if failed:
+        return (("fail", "DNS",
+                 "DNS isn't resolving anything - every name failed"),
+                resolved)
+    return (("ok", "DNS",
+             f"all {len(names)} names resolve "
+             f"({', '.join(names)})"), resolved)
+
+
+def _deep_check_tls(hosts):
+    if not hosts:
+        return ("info", "TLS certificates",
+                "no names resolved, so no certificates to inspect")
+    worst, notes = "ok", []
+    soonest = None
+    now = datetime.datetime.now(datetime.timezone.utc)
+    now = now.replace(tzinfo=None)
+    for host in hosts[:5]:
+        try:
+            ctx = ssl.create_default_context()
+            with socket.create_connection((host, 443), timeout=5) as s:
+                with ctx.wrap_socket(s, server_hostname=host) as tls:
+                    cert = tls.getpeercert()
+            expiry = datetime.datetime.strptime(
+                cert["notAfter"], "%b %d %H:%M:%S %Y %Z")
+            days = (expiry - now).days
+        except Exception:
+            worst = "fail"
+            notes.append(f"{host}: TLS handshake failed")
+            continue
+        if days < 0:
+            worst = "fail"
+            notes.append(f"{host}: certificate EXPIRED")
+        elif days < 21:
+            if worst == "ok":
+                worst = "warn"
+            notes.append(f"{host}: {days} day(s) of certificate left")
+        elif soonest is None or days < soonest[1]:
+            soonest = (host, days)
+    if worst == "fail":
+        return ("fail", "TLS certificates", "; ".join(notes))
+    if worst == "warn":
+        return ("warn", "TLS certificates",
+                "; ".join(notes) + " - renewal should be automatic; "
+                "if it isn't, that's a fire drill")
+    if soonest:
+        return ("ok", "TLS certificates",
+                f"all valid - soonest expiry is {soonest[0]} in "
+                f"{soonest[1]} days")
+    return ("ok", "TLS certificates", "all valid")
+
+
+def _newest_nightly_tar():
+    pats = glob.glob(os.path.expanduser("~/backups/fangnet-*.tar.gz"))
+    if not pats:
+        return None
+    return max(pats, key=lambda p: os.path.getmtime(p))
+
+
+def _deep_check_backup_freshness():
+    results = []
+    tar = _newest_nightly_tar()
+    if tar is None:
+        results.append(("info", "Backup freshness",
+                        "no nightly backup tars in ~/backups on this "
+                        "box"))
+    else:
+        age = time.time() - os.path.getmtime(tar)
+        name = os.path.basename(tar)
+        if age > 72 * 3600:
+            results.append(("fail", "Backup freshness",
+                            f"newest backup ({name}) is "
+                            f"{_age_text(age)} old - past the 3-day "
+                            "line; check the nightly job"))
+        elif age > 36 * 3600:
+            results.append(("warn", "Backup freshness",
+                            f"newest backup ({name}) is "
+                            f"{_age_text(age)} old - last night's run "
+                            "may have skipped"))
+        else:
+            results.append(("ok", "Backup freshness",
+                            f"newest backup ({name}) is "
+                            f"{_age_text(age)} old"))
+    log = os.path.expanduser("~/offsite-backup/last-run.log")
+    if os.path.exists(log):
+        age = time.time() - os.path.getmtime(log)
+        try:
+            with open(log) as f:
+                tail = f.read().splitlines()[-40:]
+        except OSError:
+            tail = []
+        starts = [i for i, ln in enumerate(tail) if "run start" in ln]
+        last_run = tail[starts[-1]:] if starts else tail
+        failed = any("FAIL" in ln for ln in last_run)
+        finished = any("run OK" in ln for ln in last_run)
+        if failed:
+            results.append(("warn", "Offsite backup (B2)",
+                            "the last offsite run reported a FAIL - "
+                            "see ~/offsite-backup/last-run.log"))
+        elif age > 48 * 3600:
+            results.append(("warn", "Offsite backup (B2)",
+                            f"offsite log is {_age_text(age)} old - "
+                            "the nightly upload may have stopped"))
+        elif finished:
+            results.append(("ok", "Offsite backup (B2)",
+                            f"last run OK, {_age_text(age)} ago"))
+        else:
+            results.append(("info", "Offsite backup (B2)",
+                            "offsite kit is here; the last run's "
+                            "ending isn't in the log tail"))
+    return results
+
+
+def _deep_check_backup_verify():
+    results = []
+    tar = _newest_nightly_tar()
+    if tar is None:
+        results.append(("info", "Backup verification",
+                        "no local backup tar to test-restore"))
+    else:
+        name = os.path.basename(tar)
+        try:
+            # Read the archive with output thrown away: tar only
+            # reaches the end if every block - and the gzip CRC -
+            # checks out. Listing it is the restore test.
+            p = subprocess.run(["tar", "tzf", tar],
+                               stdout=subprocess.DEVNULL,
+                               stderr=subprocess.PIPE, text=True,
+                               timeout=180)
+            if p.returncode == 0:
+                size = _human_size(os.path.getsize(tar))
+                results.append(("ok", "Backup verification",
+                                f"{name} reads end-to-end ({size}) - "
+                                "it's a backup, not a rumor"))
+            else:
+                err = (p.stderr.strip().splitlines()
+                       or ["unknown error"])[0]
+                results.append(("fail", "Backup verification",
+                                f"{name} FAILED its read-through - "
+                                f"tar says: {err}"))
+        except subprocess.TimeoutExpired:
+            results.append(("warn", "Backup verification",
+                            "read-through of the newest tar didn't "
+                            "finish in 3 minutes - unproven, not "
+                            "failed"))
+        except Exception:
+            results.append(("info", "Backup verification",
+                            "couldn't run the read-through - skipped"))
+    results.append(_deep_verify_b2())
+    return results
+
+
+def _read_env_file(path):
+    """KEY=VALUE pairs from a shell-style env file. Values stay home."""
+    env = {}
+    try:
+        with open(path) as f:
+            for ln in f:
+                ln = ln.strip()
+                if ln and not ln.startswith("#") and "=" in ln:
+                    k, v = ln.split("=", 1)
+                    env[k.strip()] = v.strip().strip("\"'")
+    except OSError:
+        pass
+    return env
+
+
+def _deep_verify_b2():
+    title = "Offsite restore test"
+    env_path = os.path.expanduser("~/offsite-backup/b2.env")
+    rclone = os.path.expanduser("~/bin/rclone")
+    if not os.path.exists(env_path):
+        return ("info", title,
+                "B2 offsite isn't configured on this box - nothing "
+                "to pull back")
+    if not os.path.exists(rclone):
+        return ("info", title, "rclone isn't in ~/bin - skipped")
+    env = _read_env_file(env_path)
+    bucket = env.get("B2_BUCKET")
+    if not bucket or not env.get("B2_ACCOUNT_ID") \
+            or not env.get("B2_APPLICATION_KEY"):
+        return ("info", title, "b2.env is missing pieces - skipped")
+    conf = probe = None
+    try:
+        fd, conf = tempfile.mkstemp(prefix="fang-deep-rclone-")
+        with os.fdopen(fd, "w") as f:
+            f.write("[b2]\ntype = b2\naccount = %s\nkey = %s\n"
+                    % (env["B2_ACCOUNT_ID"],
+                       env["B2_APPLICATION_KEY"]))
+        rc, out = _doctor_run(
+            [rclone, "--config", conf, "lsjson", "--recursive",
+             f"b2:{bucket}"], timeout=90)
+        if rc != 0 or not out:
+            return ("warn", title,
+                    "couldn't list the B2 bucket - network or key "
+                    "trouble; the local backup above still verified")
+        try:
+            objects = [o for o in json.loads(out)
+                       if not o.get("IsDir") and o.get("Size", 0) > 0]
+        except ValueError:
+            return ("warn", title,
+                    "B2 answered with something unreadable - skipped")
+        if not objects:
+            return ("warn", title,
+                    "the B2 bucket is EMPTY - the offsite policy "
+                    "isn't in force yet")
+        smallest = min(objects, key=lambda o: o["Size"])
+        fd, probe = tempfile.mkstemp(prefix="fang-deep-probe-")
+        os.close(fd)
+        os.unlink(probe)  # rclone wants to create it fresh
+        rc, _ = _doctor_run(
+            [rclone, "--config", conf, "copyto",
+             f"b2:{bucket}/{smallest['Path']}", probe], timeout=90)
+        if rc == 0 and os.path.exists(probe) \
+                and os.path.getsize(probe) == smallest["Size"]:
+            return ("ok", title,
+                    f"pulled {smallest['Path']} "
+                    f"({_human_size(smallest['Size'])}) back from B2 "
+                    "and the size matches - restores actually work")
+        return ("warn", title,
+                "the test download from B2 didn't come back clean - "
+                "worth a look before you ever need it")
+    finally:
+        for path in (conf, probe):
+            if path:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+
+
+_DEEP_SYSTEM_UNITS = ["clarion-api.service",
+                      "straightstreet-site.service", "docker.service",
+                      "tailscaled.service", "cloudflared.service"]
+_DEEP_USER_UNITS = ["cloudflared.service"]
+
+
+def _unit_exists(name, user=False):
+    args = ["systemctl"] + (["--user"] if user else [])
+    args += ["list-unit-files", "--no-legend", name]
+    rc, out = _doctor_run(args, timeout=8)
+    return rc == 0 and name.split(".")[0] in out
+
+
+def _deep_check_services():
+    if not shutil.which("systemctl"):
+        return ("info", "Service dependencies",
+                "no systemctl here - services not checked")
+    checked, down = [], []
+    for name in _DEEP_SYSTEM_UNITS:
+        if _unit_exists(name):
+            _, out = _doctor_run(["systemctl", "is-active", name],
+                                 timeout=8)
+            state = out.strip()
+            checked.append(name)
+            if state != "active":
+                down.append(f"{name} is {state or 'unknown'}")
+    for name in _DEEP_USER_UNITS:
+        if _unit_exists(name, user=True):
+            _, out = _doctor_run(
+                ["systemctl", "--user", "is-active", name], timeout=8)
+            state = out.strip()
+            checked.append(name + " (user)")
+            if state != "active":
+                down.append(f"{name} (user) is {state or 'unknown'}")
+    if not checked:
+        return ("info", "Service dependencies",
+                "none of the fleet's key services live on this box")
+    if down:
+        return ("warn", "Service dependencies",
+                "; ".join(down) + " - systemctl status has details")
+    return ("ok", "Service dependencies",
+            f"all {len(checked)} key service(s) active: " +
+            ", ".join(checked))
+
+
+def _deep_check_disk_all():
+    seen, worst = set(), None
+    for _, mp, fstype, _opts in _mounts():
+        if fstype in _DEEP_PSEUDO_FS or mp in seen:
+            continue
+        if mp.startswith("/snap/") or "/snap/" in mp:
+            continue
+        seen.add(mp)
+        try:
+            u = shutil.disk_usage(mp)
+        except OSError:
+            continue
+        if u.total == 0:
+            continue
+        pct = u.used * 100 // u.total
+        if worst is None or pct > worst[1]:
+            worst = (mp, pct)
+    if worst is None:
+        return ("info", "Disk space (all mounts)",
+                "no real filesystems found to measure")
+    mp, pct = worst
+    if pct > 92:
+        return ("fail", "Disk space (all mounts)",
+                f"{mp} is {pct}% full - something is about to start "
+                "failing in creative ways")
+    if pct > 80:
+        return ("warn", "Disk space (all mounts)",
+                f"fullest mount is {mp} at {pct}%")
+    return ("ok", "Disk space (all mounts)",
+            f"fullest mount is {mp} at {pct}% - room everywhere")
+
+
+_LOG_PATTERNS = [
+    (re.compile(r"segfault", re.I), "segfaults"),
+    (re.compile(r"out of memory|oom-kill|killed process", re.I),
+     "out-of-memory kills"),
+    (re.compile(r"I/O error"), "I/O errors"),
+    (re.compile(r"kernel panic", re.I), "kernel panics"),
+]
+
+
+def _deep_check_logs():
+    if not shutil.which("journalctl"):
+        return ("info", "Log scan",
+                "no journalctl here - logs not scanned")
+    since = _since_24h()
+    rc, out = _doctor_run(
+        ["journalctl", "--since", since, "-p", "err", "--no-pager",
+         "-o", "cat", "-n", "400"], timeout=25)
+    if rc is None:
+        return ("info", "Log scan",
+                "journalctl wouldn't talk - skipped")
+    findings = []
+    for pat, label in _LOG_PATTERNS:
+        n = len(pat.findall(out))
+        if n:
+            findings.append(f"{n} {label}")
+    err_lines = len([ln for ln in out.splitlines() if ln.strip()])
+    rc2, auth = _doctor_run(
+        ["journalctl", "--since", since, "--no-pager", "-o", "cat",
+         "-n", "1000", "-g", "Failed password"], timeout=25)
+    failed_pw = 0
+    if rc2 == 0:
+        failed_pw = len([ln for ln in auth.splitlines() if ln.strip()])
+    if failed_pw > 50:
+        findings.append(f"{failed_pw} failed SSH passwords - "
+                        "somebody is rattling the door")
+    if findings:
+        return ("warn", "Log scan", "last 24h: " + "; ".join(findings))
+    if err_lines > 100:
+        return ("warn", "Log scan",
+                f"{err_lines} error-level log lines in the last 24h - "
+                "no single villain, but something is grumbling")
+    return ("ok", "Log scan",
+            "nothing scary in the last day's logs - no segfaults, "
+            "no memory kills, no break-in storm")
+
+
+def _deep_check_drift():
+    results = []
+    cf_dir = os.path.expanduser("~/.cloudflared")
+    conf = os.path.join(cf_dir, "config.yml")
+    if os.path.isdir(cf_dir):
+        backups = sorted(glob.glob(os.path.join(cf_dir,
+                                                "config.yml.bak-*")))
+        if os.path.exists(conf) and backups:
+            newest = backups[-1]
+            current = saved = None
+            try:
+                with open(conf, "rb") as f:
+                    current = f.read()
+                with open(newest, "rb") as f:
+                    saved = f.read()
+            except OSError:
+                pass
+            if current is not None and current == saved:
+                results.append(("ok", "Cloudflared config",
+                                "matches its newest backup"))
+            elif current is not None:
+                results.append(("info", "Cloudflared config",
+                                "differs from its newest backup (" +
+                                os.path.basename(newest) + ") - "
+                                "normal if you have edited since; the "
+                                "backup is your way back"))
+        elif backups and not os.path.exists(conf):
+            results.append(("warn", "Cloudflared config",
+                            "config.yml is missing but backups exist "
+                            "- the tunnel will not start like that"))
+        elif os.path.exists(conf):
+            results.append(("info", "Cloudflared config",
+                            "present, but no backups to compare with"))
+    home = os.path.expanduser("~")
+    site_dirs = [d for d in glob.glob(os.path.join(home, "*.fangnet.me"))
+                 + glob.glob(os.path.join(home, "*.fangbook.shop"))
+                 if os.path.isdir(d)]
+    if site_dirs:
+        stray = []
+        for d in site_dirs:
+            for root, dirs, files in os.walk(d):
+                dirs[:] = [x for x in dirs
+                           if x not in ("img", "media", "node_modules",
+                                        "editions-files")]
+                for name in files:
+                    if ".bak" in name:
+                        stray.append(os.path.join(root, name))
+            if len(stray) > 200:
+                break
+        if stray:
+            results.append(("warn", "Web root hygiene",
+                            f"{len(stray)} backup file(s) sitting in "
+                            "web roots (first: " +
+                            os.path.relpath(stray[0], home) +
+                            ") - fleet rule: backups live in "
+                            "~/site-backups, never in a served tree"))
+        else:
+            results.append(("ok", "Web root hygiene",
+                            "no stray .bak files in any web root"))
+    if not results:
+        return ("info", "Configuration drift",
+                "no cloudflared config or fleet web roots here to "
+                "compare")
+    return results
+
+
+_FLEET_ENDPOINTS = [
+    ("fangnet.me", "fangnet.me site", 8106),
+    ("clarion.fangnet.me", "Clarion site", 8122),
+    ("clarion-api", "Clarion API", 8132),
+    ("owensboroaa.fangnet.me", "AA site", 8136),
+    ("clarion-cloud", "Clarion Cloud", 8137),
+]
+
+
+def _http_status(url, timeout=4):
+    """HTTP status for a URL, or None when nothing answers."""
+    req = urllib.request.Request(url,
+                                 headers={"User-Agent": "fang-doctor"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except Exception:
+        return None
+
+
+def _deep_check_fleet_http():
+    home = os.path.expanduser("~")
+    present = [(label, port) for marker, label, port in _FLEET_ENDPOINTS
+               if os.path.exists(os.path.join(home, marker))]
+    if not present:
+        return ("info", "FangNet services",
+                "no FangNet sites live on this box")
+    good, bad = [], []
+    for label, port in present:
+        status = _http_status(f"http://127.0.0.1:{port}/")
+        if status == 200:
+            good.append(label)
+        elif status is None:
+            bad.append(f"{label} (port {port}) isn't answering")
+        else:
+            bad.append(f"{label} (port {port}) answered HTTP {status}")
+    if bad:
+        return ("warn", "FangNet services", "; ".join(bad))
+    return ("ok", "FangNet services",
+            f"all {len(good)} local service(s) answering: " +
+            ", ".join(good))
+
+
+def _run_deep_checks():
+    """All deep checks, in display order. Doctor --deep only."""
+    checks = []
+    _flatten_deep(checks, _deep_safe("Filesystem integrity",
+                                     _deep_check_fs_integrity))
+    _flatten_deep(checks, _deep_safe("Drive health (SMART)",
+                                     _deep_check_smart))
+    _flatten_deep(checks, _deep_safe("RAID / ZFS", _deep_check_raid))
+    _flatten_deep(checks, _deep_safe("Containers",
+                                     _deep_check_containers))
+    _flatten_deep(checks, _deep_safe("Network (deep)",
+                                     _deep_check_network))
+    try:
+        dns_result, resolved = _deep_dns()
+    except Exception:
+        dns_result = ("info", "DNS",
+                      "the DNS check tripped over itself - skipped")
+        resolved = []
+    checks.append(dns_result)
+    _flatten_deep(checks, _deep_safe("TLS certificates",
+                                     _deep_check_tls, resolved))
+    _flatten_deep(checks, _deep_safe("Backup freshness",
+                                     _deep_check_backup_freshness))
+    _flatten_deep(checks, _deep_safe("Backup verification",
+                                     _deep_check_backup_verify))
+    _flatten_deep(checks, _deep_safe("Service dependencies",
+                                     _deep_check_services))
+    _flatten_deep(checks, _deep_safe("Disk space (all mounts)",
+                                     _deep_check_disk_all))
+    _flatten_deep(checks, _deep_safe("Log scan", _deep_check_logs))
+    _flatten_deep(checks, _deep_safe("Configuration drift",
+                                     _deep_check_drift))
+    _flatten_deep(checks, _deep_safe("FangNet services",
+                                     _deep_check_fleet_http))
+    return checks
 
 
 
@@ -1301,7 +2134,11 @@ def build_parser():
     sp.add_argument("package", nargs="?", metavar="package",
                     help="installed package to explain")
 
-    sub.add_parser("doctor", help="check your system for common problems")
+    sp = sub.add_parser("doctor",
+                        help="check your system for common problems")
+    sp.add_argument("--deep", action="store_true",
+                    help="also run the deep suite: drives, containers, "
+                         "backups (with a real restore test), the works")
 
     sp = sub.add_parser("fix", help="fix what fang doctor finds (asks first)")
     sp.add_argument("--dry-run", action="store_true",
@@ -1394,7 +2231,7 @@ def main(argv=None):
         return _cmd_orphans(raw, extra, orphans_confirmed)
 
     elif args.command == "doctor":
-        return _cmd_doctor()
+        return _cmd_doctor(deep=args.deep)
 
     elif args.command == "fix":
         if fix_apply_ids is not None:
